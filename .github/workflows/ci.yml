@@ -49,4 +49,4 @@ jobs:
       - name: Run pytest suite (offline)
         env:
           FOCAL_DATA_DIR: ${{ runner.temp }}/focal-ci-data
-        run: pytest -v
+        run: python -m pytest -v
