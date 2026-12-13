@@ -1,0 +1,296 @@
+"""Shared request payloads, safe path validation, thumbnail LRU cache, and photo resolvers."""
+from __future__ import annotations
+
+import io
+import threading
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+from fastapi import HTTPException
+from PIL import Image, ImageOps
+from pydantic import BaseModel
+
+import core.storage as storage
+from core.config import DEFAULT_OUTPUT_DIR
+from core.scraper import collect_local_images
+
+
+class LocationPayload(BaseModel):
+    label: str = ""
+    lat: float | None = None
+    lon: float | None = None
+    apply_if_missing: bool = True
+    gps_mode: str = "hybrid"
+
+
+class DateConfigPayload(BaseModel):
+    enabled: bool = False
+    start_date: str = ""
+    start_time: str = "20:00"
+    end_date: str = ""
+    end_time: str = "05:00"
+    mode: str = "fix_missing_or_suspect"
+
+
+class EventPayload(BaseModel):
+    name: str = "Nouvel événement"
+    source_type: str = "url"
+    source: str = ""
+    output_dir: str = DEFAULT_OUTPUT_DIR
+    location: LocationPayload | None = None
+    date_config: DateConfigPayload | None = None
+    threshold: float = 0.42
+    pet_threshold: float = 0.45
+    selected_quality: str = "best"
+    quality_choices: list[dict[str, Any]] | None = None
+    subgalleries: list[dict[str, Any]] | None = None
+    selected_subgalleries: list[str] | None = None
+    filter_blurry: bool = False
+    filter_duplicates: bool = False
+    probe_warning: str = ""
+    access_code: str = ""
+    selected_person_ids: list[str] | None = None
+
+
+class EventUpdatePayload(BaseModel):
+    name: str | None = None
+    source_type: str | None = None
+    source: str | None = None
+    output_dir: str | None = None
+    location: LocationPayload | None = None
+    date_config: DateConfigPayload | None = None
+    threshold: float | None = None
+    pet_threshold: float | None = None
+    selected_quality: str | None = None
+    quality_choices: list[dict[str, Any]] | None = None
+    subgalleries: list[dict[str, Any]] | None = None
+    selected_subgalleries: list[str] | None = None
+    filter_blurry: bool | None = None
+    filter_duplicates: bool | None = None
+    probe_warning: str | None = None
+    access_code: str | None = None
+    selected_person_ids: list[str] | None = None
+
+
+class ProbePayload(BaseModel):
+    url: str | None = None
+    access_code: str | None = None
+
+
+class RematchPayload(BaseModel):
+    force_reindex: bool = False
+
+
+class AddToDbPayload(BaseModel):
+    person_id: str = "all"
+    filenames: list[str] | None = None
+
+
+class ApplyTagsPayload(BaseModel):
+    person_id: str = "all"
+    filenames: list[str] | None = None
+    include_person: bool = True
+    include_event: bool = True
+    include_location: bool = True
+    include_date: bool = False
+    include_category: bool = False
+    custom_tags: list[str] | None = None
+
+
+class PersonPayload(BaseModel):
+    name: str
+    kind: str = "person"
+    owner_person_ids: list[str] | None = None
+    use_collar_cue: bool = True
+
+
+class PersonUpdatePayload(BaseModel):
+    name: str | None = None
+    kind: str | None = None
+    owner_person_ids: list[str] | None = None
+    use_collar_cue: bool | None = None
+
+
+class ModelDownloadPayload(BaseModel):
+    model_ids: list[str]
+
+
+class EnsureSelectionModelsPayload(BaseModel):
+    person_ids: list[str] = []
+
+
+class FaceSelectPayload(BaseModel):
+    face_idx: int | None = None
+
+
+class FolderActionPayload(BaseModel):
+    path: str
+    fallback_path: str | None = None
+
+
+class AppSettingsPayload(BaseModel):
+    auto_clear_cache_on_exit: bool | None = None
+    pet_reid_variant: str | None = None
+
+
+def safe_child_path(base_dir: Path, filename: str) -> Path:
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="Nom de fichier invalide.")
+    resolved = (base_dir / filename).resolve()
+    if resolved.parent != base_dir.resolve():
+        raise HTTPException(status_code=400, detail="Chemin interdit.")
+    return resolved
+
+
+_THUMB_CACHE_MAX = 128
+_thumb_cache_lock = threading.Lock()
+_thumb_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+
+
+def _thumb_cache_key(src_path: Path, *extra: Any) -> tuple[Any, ...] | None:
+    try:
+        st = src_path.stat()
+        return (str(src_path), st.st_mtime_ns, st.st_size, *extra)
+    except OSError:
+        return None
+
+
+def _thumb_cache_get(key: tuple[Any, ...] | None) -> bytes | None:
+    if key is None:
+        return None
+    with _thumb_cache_lock:
+        val = _thumb_cache.get(key)
+        if val is not None:
+            _thumb_cache.move_to_end(key)
+        return val
+
+
+def _thumb_cache_put(key: tuple[Any, ...] | None, val: bytes) -> None:
+    if key is None:
+        return
+    with _thumb_cache_lock:
+        _thumb_cache[key] = val
+        _thumb_cache.move_to_end(key)
+        while len(_thumb_cache) > _THUMB_CACHE_MAX:
+            _thumb_cache.popitem(last=False)
+
+
+def render_jpeg_thumbnail(src_path: Path, max_side: int = 900, quality: int = 86) -> bytes:
+    key = _thumb_cache_key(src_path, "thumb", max_side, quality)
+    cached = _thumb_cache_get(key)
+    if cached is not None:
+        return cached
+    with Image.open(src_path) as img:
+        try:
+            img.draft("RGB", (max_side * 2, max_side * 2))
+        except Exception:
+            pass
+        img = ImageOps.exif_transpose(img)
+        rgb = img if img.mode == "RGB" else img.convert("RGB")
+        rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+        data = buf.getvalue()
+    _thumb_cache_put(key, data)
+    return data
+
+
+def render_face_crop(src_path: Path, bbox_norm: list[float], size: int = 160) -> bytes:
+    """Crop a tight centered square around bbox_norm with 25% breathing room."""
+    key = _thumb_cache_key(src_path, "crop", tuple(round(float(v), 4) for v in bbox_norm), size)
+    cached = _thumb_cache_get(key)
+    if cached is not None:
+        return cached
+    with Image.open(src_path) as img:
+        try:
+            img.draft("RGB", (1400, 1400))
+        except Exception:
+            pass
+        img = ImageOps.exif_transpose(img)
+        rgb = img if img.mode == "RGB" else img.convert("RGB")
+        w, h = rgb.size
+        x1 = bbox_norm[0] * w
+        y1 = bbox_norm[1] * h
+        x2 = bbox_norm[2] * w
+        y2 = bbox_norm[3] * h
+        bw = max(1.0, x2 - x1)
+        bh = max(1.0, y2 - y1)
+        cx = (x1 + x2) / 2.0
+        cy = (y1 + y2) / 2.0
+        side = max(bw, bh) * 1.45
+        half = side / 2.0
+        left = int(round(max(0.0, cx - half)))
+        top = int(round(max(0.0, cy - half)))
+        right = int(round(min(float(w), cx + half)))
+        bottom = int(round(min(float(h), cy + half)))
+        if right <= left or bottom <= top:
+            crop = rgb
+        else:
+            crop = rgb.crop((left, top, right, bottom))
+        crop = ImageOps.fit(crop, (size, size), method=Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        crop.save(buf, format="JPEG", quality=88, optimize=True)
+        data = buf.getvalue()
+    _thumb_cache_put(key, data)
+    return data
+
+
+def resolve_event_photo_path(
+    ev: dict[str, Any],
+    filename: str,
+    *,
+    out_dir: Path | None = None,
+    include_all_output_dirs: bool = False,
+    prefer_source_folder: bool = False,
+) -> Path | None:
+    """Resolve an event photo path across output folders, cache, and recursive local subfolders."""
+    photos_cache_dir = storage.CACHE_DIR / str(ev.get("id") or "") / "photos"
+    src_folder = (
+        Path(ev["source"]).expanduser().resolve()
+        if ev.get("source_type") == "folder" and ev.get("source")
+        else None
+    )
+
+    candidate_dirs: list[Path] = []
+    if prefer_source_folder and src_folder:
+        candidate_dirs.append(src_folder)
+    if out_dir:
+        candidate_dirs.append(out_dir)
+    if photos_cache_dir:
+        candidate_dirs.append(photos_cache_dir)
+    if not prefer_source_folder and src_folder:
+        candidate_dirs.append(src_folder)
+
+    for base in candidate_dirs:
+        if not base or not base.exists():
+            continue
+        try:
+            cand = safe_child_path(base, filename)
+            if cand.exists() and cand.is_file():
+                return cand
+        except HTTPException:
+            pass
+
+    if src_folder and src_folder.exists() and src_folder.is_dir():
+        try:
+            for p in collect_local_images(str(src_folder)):
+                if p.name == filename:
+                    return p
+        except OSError:
+            pass
+
+    if include_all_output_dirs and ev.get("id"):
+        results = storage.load_event_results(str(ev["id"]))
+        if results:
+            for p_entry in (results.get("people") or {}).values():
+                folder_str = p_entry.get("folder_path")
+                if not folder_str:
+                    continue
+                try:
+                    cand = safe_child_path(Path(folder_str).expanduser(), filename)
+                    if cand.exists() and cand.is_file():
+                        return cand
+                except HTTPException:
+                    pass
+    return None

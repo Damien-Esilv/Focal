@@ -1,0 +1,1333 @@
+from __future__ import annotations
+
+import queue
+import threading
+import uuid
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from core.face_engine import (
+    FaceEngine,
+    engine,
+    load_person_ref_embeddings,
+    match_people,
+    resolve_person_references,
+    save_person_ref_embeddings,
+)
+from core.geo_exif import prepare_metadata_plan, write_prepared_metadata
+from core.model_hub import (
+    HUMAN_MODEL_ID,
+    PET_DETECTOR_ID,
+    is_model_installed,
+    model_manager,
+    pet_reid_id_for_variant,
+)
+from core.pet_engine import COLLAR_DIM, pet_engine, resolve_pet_references
+from core.scraper import collect_local_images, download_images, extract_image_urls_with_session
+from core.storage import (
+    get_app_settings,
+    get_event,
+    get_event_embeddings_path,
+    get_event_photos_dir,
+    get_person,
+    get_person_dir,
+    get_person_ref_cache_path,
+    load_event_results,
+    now_iso,
+    sanitize_folder_name,
+    save_event_results,
+    save_person_photos,
+    update_event,
+)
+
+
+def index_event_media(
+    photo_paths: list[Path],
+    cache_npz: Path,
+    *,
+    include_humans: bool,
+    include_pets: bool,
+    pet_variant: str = "base",
+    force_reindex: bool = False,
+    on_progress: Callable[[int, int, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """
+    Incrementally index human faces and/or individual pets in a single image-decode pass.
+    Preserves already-indexed human faces when adding pet indexing later (and vice-versa).
+    """
+    existing = None if force_reindex else engine.load_index(cache_npz)
+    if existing is not None:
+        indexed_files: list[str] = list(existing["indexed_files"])
+        indexed_modes: set[str] = set(existing.get("indexed_modes") or [])
+        saved_pet_variant = existing.get("pet_variant") or "base"
+
+        face_file_indices = existing["face_file_indices"].tolist()
+        face_embs = [existing["face_embeddings"][i] for i in range(existing["face_embeddings"].shape[0])]
+        face_bboxes = [existing["face_bboxes"][i] for i in range(existing["face_bboxes"].shape[0])]
+        raw_fn = existing.get("face_bboxes_norm")
+        face_bboxes_norm = (
+            [raw_fn[i] for i in range(raw_fn.shape[0])]
+            if raw_fn is not None and raw_fn.shape[0] == existing["face_bboxes"].shape[0]
+            else [np.zeros(4, dtype=np.float32) for _ in range(existing["face_bboxes"].shape[0])]
+        )
+        face_scores = existing["face_scores"].tolist()
+
+        if include_pets and ("pet" not in indexed_modes or saved_pet_variant != pet_variant):
+            pet_file_indices: list[int] = []
+            pet_embs: list[np.ndarray] = []
+            pet_bboxes: list[np.ndarray] = []
+            pet_bboxes_norm: list[np.ndarray] = []
+            pet_scores: list[float] = []
+            pet_collar_hists: list[np.ndarray] = []
+            pet_collar_strengths: list[float] = []
+            indexed_modes.discard("pet")
+        elif "pet_embeddings" in existing:
+            pet_file_indices = existing["pet_file_indices"].tolist()
+            pet_embs = [existing["pet_embeddings"][i] for i in range(existing["pet_embeddings"].shape[0])]
+            pet_bboxes = [existing["pet_bboxes"][i] for i in range(existing["pet_bboxes"].shape[0])]
+            pet_bboxes_norm = [existing["pet_bboxes_norm"][i] for i in range(existing["pet_bboxes_norm"].shape[0])]
+            pet_scores = existing["pet_scores"].tolist()
+            pet_collar_hists = [existing["pet_collar_hists"][i] for i in range(existing["pet_collar_hists"].shape[0])]
+            pet_collar_strengths = existing["pet_collar_strengths"].tolist()
+        else:
+            pet_file_indices = []
+            pet_embs = []
+            pet_bboxes = []
+            pet_bboxes_norm = []
+            pet_scores = []
+            pet_collar_hists = []
+            pet_collar_strengths = []
+    else:
+        indexed_files = []
+        indexed_modes = set()
+        face_file_indices = []
+        face_embs = []
+        face_bboxes = []
+        face_bboxes_norm = []
+        face_scores = []
+        pet_file_indices = []
+        pet_embs = []
+        pet_bboxes = []
+        pet_bboxes_norm = []
+        pet_scores = []
+        pet_collar_hists = []
+        pet_collar_strengths = []
+
+    file_idx_by_name: dict[str, int] = {name: i for i, name in enumerate(indexed_files)}
+    human_known = set(indexed_files) if "human" in indexed_modes else set()
+    pet_known = set(indexed_files) if "pet" in indexed_modes else set()
+
+    work_items: list[tuple[Path, bool, bool]] = []
+    for p in photo_paths:
+        need_h = include_humans and (p.name not in human_known)
+        need_p = include_pets and (p.name not in pet_known)
+        if need_h or need_p:
+            work_items.append((p, need_h, need_p))
+
+    total = len(photo_paths)
+    done_count = total - len(work_items)
+    if on_progress and total > 0:
+        on_progress(done_count, total, "Cache loaded" if done_count else "Starting")
+
+    def _build_snapshot() -> dict[str, Any]:
+        modes_out = set(indexed_modes)
+        if include_humans:
+            modes_out.add("human")
+        if include_pets:
+            modes_out.add("pet")
+        return {
+            "indexed_files": indexed_files,
+            "indexed_modes": sorted(modes_out),
+            "pet_variant": pet_variant,
+            "face_file_indices": np.array(face_file_indices, dtype=np.int32),
+            "face_embeddings": np.stack(face_embs, axis=0) if face_embs else np.zeros((0, 512), dtype=np.float32),
+            "face_bboxes": np.stack(face_bboxes, axis=0) if face_bboxes else np.zeros((0, 4), dtype=np.float32),
+            "face_bboxes_norm": np.stack(face_bboxes_norm, axis=0) if face_bboxes_norm else np.zeros((0, 4), dtype=np.float32),
+            "face_scores": np.array(face_scores, dtype=np.float32),
+            "pet_file_indices": np.array(pet_file_indices, dtype=np.int32),
+            "pet_embeddings": np.stack(pet_embs, axis=0) if pet_embs else np.zeros((0, 512), dtype=np.float32),
+            "pet_bboxes": np.stack(pet_bboxes, axis=0) if pet_bboxes else np.zeros((0, 4), dtype=np.float32),
+            "pet_bboxes_norm": np.stack(pet_bboxes_norm, axis=0) if pet_bboxes_norm else np.zeros((0, 4), dtype=np.float32),
+            "pet_scores": np.array(pet_scores, dtype=np.float32),
+            "pet_collar_hists": np.stack(pet_collar_hists, axis=0) if pet_collar_hists else np.zeros((0, COLLAR_DIM), dtype=np.float32),
+            "pet_collar_strengths": np.array(pet_collar_strengths, dtype=np.float32),
+        }
+
+    dirty = False
+    if work_items:
+        human_app = engine.ensure_loaded() if include_humans else None
+        if include_pets:
+            pet_engine.ensure_loaded(variant=pet_variant)
+
+        workers = engine.hardware["decode_workers"]
+        prefetch_limit = workers * 2
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = deque()
+            item_iter = iter(work_items)
+
+            for _ in range(min(prefetch_limit, len(work_items))):
+                p, nh, np_ = next(item_iter)
+                pending.append((p, nh, np_, pool.submit(FaceEngine.load_image_bgr, p)))
+
+            while pending:
+                if cancel_event and cancel_event.is_set():
+                    for _, _, _, fut in pending:
+                        fut.cancel()
+                    break
+
+                path, need_h, need_p, fut = pending.popleft()
+                try:
+                    n_p, n_nh, n_np = next(item_iter)
+                    pending.append((n_p, n_nh, n_np, pool.submit(FaceEngine.load_image_bgr, n_p)))
+                except StopIteration:
+                    pass
+
+                bgr = fut.result()
+                if path.name in file_idx_by_name:
+                    file_idx = file_idx_by_name[path.name]
+                else:
+                    file_idx = len(indexed_files)
+                    indexed_files.append(path.name)
+                    file_idx_by_name[path.name] = file_idx
+
+                if need_h and human_app is not None:
+                    faces = engine._extract_faces_from_bgr(human_app, bgr)
+                    for face in faces:
+                        face_file_indices.append(file_idx)
+                        face_embs.append(face["embedding"])
+                        face_bboxes.append(np.asarray(face["bbox"], dtype=np.float32))
+                        face_bboxes_norm.append(np.asarray(face["bbox_norm"], dtype=np.float32))
+                        face_scores.append(float(face["det_score"]))
+
+                if need_p:
+                    pets = pet_engine.extract_pets_from_bgr(bgr)
+                    for pet in pets:
+                        pet_file_indices.append(file_idx)
+                        pet_embs.append(pet["embedding"])
+                        pet_bboxes.append(np.asarray(pet["bbox"], dtype=np.float32))
+                        pet_bboxes_norm.append(np.asarray(pet["bbox_norm"], dtype=np.float32))
+                        pet_scores.append(float(pet["det_score"]))
+                        pet_collar_hists.append(np.asarray(pet["collar_hist"], dtype=np.float32))
+                        pet_collar_strengths.append(float(pet["collar_strength"]))
+
+                dirty = True
+                done_count += 1
+                if on_progress:
+                    on_progress(done_count, total, path.name)
+                if done_count % 200 == 0:
+                    engine.save_index(cache_npz, _build_snapshot())
+
+    if not (cancel_event and cancel_event.is_set()):
+        if include_humans:
+            indexed_modes.add("human")
+        if include_pets:
+            indexed_modes.add("pet")
+
+    snapshot = _build_snapshot()
+    if dirty or not cache_npz.exists():
+        engine.save_index(cache_npz, snapshot)
+    return snapshot
+
+
+def match_pets_with_context(
+    index_data: dict[str, Any],
+    pet_refs: dict[str, dict[str, Any]],
+    human_matches: dict[str, list[dict[str, Any]]],
+    person_names: dict[str, str],
+    *,
+    threshold: float,
+    allowed_filenames: set[str] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """
+    Match individual pets using:
+      1. Biometric Re-ID cosine similarity (512-d)
+      2. Saturated collar/harness HSV signature in grey/competitive zones
+      3. Linked owner co-occurrence & spatial proximity in the same photo
+    """
+    if not pet_refs:
+        return {}
+    indexed_files: list[str] = index_data.get("indexed_files") or []
+    pet_embs: np.ndarray = index_data.get("pet_embeddings", np.zeros((0, 512), dtype=np.float32))
+    pet_file_indices: np.ndarray = index_data.get("pet_file_indices", np.zeros((0,), dtype=np.int32))
+    pet_bboxes: np.ndarray | None = index_data.get("pet_bboxes")
+    pet_bboxes_norm: np.ndarray | None = index_data.get("pet_bboxes_norm")
+    pet_collar_hists: np.ndarray | None = index_data.get("pet_collar_hists")
+    pet_collar_strengths: np.ndarray | None = index_data.get("pet_collar_strengths")
+
+    if pet_embs.shape[0] == 0 or not indexed_files:
+        return {pid: [] for pid in pet_refs}
+
+    # Pre-index matched humans per filename for fast owner co-occurrence & spatial proximity lookup
+    owners_by_file: dict[str, dict[str, list[float] | None]] = {}
+    for hid, rows in human_matches.items():
+        for r in rows:
+            fn = r.get("filename")
+            if fn:
+                owners_by_file.setdefault(fn, {})[hid] = r.get("bbox_norm")
+
+    # Pre-compute score table per detection so competing pets on the same crop can be resolved cleanly
+    best_per_det: dict[int, tuple[str, float, str, list[str]]] = {}
+    grey_floor = max(0.20, threshold - 0.10)
+
+    # First evaluate all (pet_id, det_idx) pairs above grey_floor
+    det_candidates: dict[int, list[tuple[str, float, str, list[str]]]] = {}
+    for pid, ref in pet_refs.items():
+        vecs = ref.get("vectors") or []
+        if not vecs:
+            continue
+        ref_mat = np.stack([np.asarray(v, dtype=np.float32) for v in vecs], axis=0)
+        sims = pet_embs @ ref_mat.T
+        best_bio = np.max(sims, axis=1)
+
+        use_collar = bool(ref.get("use_collar_cue", True))
+        ref_collar = ref.get("collar_hist")
+        ref_collar_str = float(ref.get("collar_strength", 0.0))
+        owner_ids = list(ref.get("owner_person_ids") or [])
+
+        cand_indices = np.where(best_bio >= grey_floor)[0]
+        for det_idx_raw in cand_indices:
+            det_idx = int(det_idx_raw)
+            file_idx = int(pet_file_indices[det_idx])
+            if file_idx < 0 or file_idx >= len(indexed_files):
+                continue
+            fname = indexed_files[file_idx]
+            if allowed_filenames is not None and fname not in allowed_filenames:
+                continue
+
+            bio_sim = float(best_bio[det_idx])
+            collar_delta = 0.0
+            if (
+                use_collar
+                and ref_collar is not None
+                and ref_collar_str >= 0.04
+                and pet_collar_hists is not None
+                and pet_collar_strengths is not None
+                and det_idx < pet_collar_hists.shape[0]
+                and float(pet_collar_strengths[det_idx]) >= 0.04
+            ):
+                csim = float(np.dot(pet_collar_hists[det_idx], ref_collar))
+                raw_delta = (csim - 0.52) * 0.14
+                collar_delta = max(-0.06, min(0.06, raw_delta))
+                # Never block a strong biometric match if the animal changed or removed its collar
+                if bio_sim >= threshold + 0.08 and collar_delta < 0.0:
+                    collar_delta = 0.0
+
+            owner_boost = 0.0
+            matched_owners: list[str] = []
+            if owner_ids and bio_sim >= threshold - 0.08:
+                f_owners = owners_by_file.get(fname) or {}
+                pet_bn = (
+                    [float(v) for v in pet_bboxes_norm[det_idx][:4]]
+                    if pet_bboxes_norm is not None and det_idx < pet_bboxes_norm.shape[0]
+                    else None
+                )
+                for oid in owner_ids:
+                    if oid not in f_owners:
+                        continue
+                    if oid in person_names and person_names[oid] not in matched_owners:
+                        matched_owners.append(person_names[oid])
+                    obn = f_owners[oid]
+                    boost = 0.055
+                    if pet_bn and obn and len(obn) == 4:
+                        px = (pet_bn[0] + pet_bn[2]) / 2.0
+                        py = (pet_bn[1] + pet_bn[3]) / 2.0
+                        ox = (obn[0] + obn[2]) / 2.0
+                        oy = min(1.0, (obn[1] + obn[3]) / 2.0 + (obn[3] - obn[1]) * 1.2)
+                        dist = ((px - ox) ** 2 + (py - oy) ** 2) ** 0.5
+                        if dist <= 0.42:
+                            boost = 0.085
+                    if boost > owner_boost:
+                        owner_boost = boost
+
+            eff_score = min(0.9999, bio_sim + collar_delta + owner_boost)
+            if eff_score < threshold:
+                continue
+
+            if bio_sim >= threshold:
+                reason = "biometric"
+            elif owner_boost > 0.0 and bio_sim + collar_delta < threshold:
+                reason = "owner_assisted"
+            elif collar_delta > 0.0:
+                reason = "collar_assisted"
+            else:
+                reason = "biometric"
+
+            det_candidates.setdefault(det_idx, []).append((pid, eff_score, reason, matched_owners))
+
+    # Each physical animal detection belongs to its highest-scoring pet identity (separates same-breed pairs)
+    for det_idx, cands in det_candidates.items():
+        cands.sort(key=lambda item: item[1], reverse=True)
+        best_per_det[det_idx] = cands[0]
+
+    matches_by_pet: dict[str, dict[str, dict[str, Any]]] = {pid: {} for pid in pet_refs}
+    for det_idx, (pid, score, reason, matched_owners) in best_per_det.items():
+        fname = indexed_files[int(pet_file_indices[det_idx])]
+        prev = matches_by_pet[pid].get(fname)
+        if prev is None or score > prev["score"]:
+            bbox_vals = (
+                [float(v) for v in pet_bboxes[det_idx][:4]]
+                if pet_bboxes is not None and det_idx < pet_bboxes.shape[0]
+                else None
+            )
+            bbox_norm_vals = (
+                [round(float(v), 4) for v in pet_bboxes_norm[det_idx][:4]]
+                if pet_bboxes_norm is not None and det_idx < pet_bboxes_norm.shape[0]
+                else None
+            )
+            entry: dict[str, Any] = {
+                "filename": fname,
+                "score": round(score, 4),
+                "co_match_ids": [],
+                "match_reason": reason,
+            }
+            if matched_owners:
+                entry["matched_owners"] = matched_owners
+            if bbox_vals and bbox_vals[2] > bbox_vals[0] and bbox_vals[3] > bbox_vals[1]:
+                entry["bbox"] = bbox_vals
+            if bbox_norm_vals and bbox_norm_vals[2] > bbox_norm_vals[0] and bbox_norm_vals[3] > bbox_norm_vals[1]:
+                entry["bbox_norm"] = bbox_norm_vals
+            matches_by_pet[pid][fname] = entry
+
+    output: dict[str, list[dict[str, Any]]] = {}
+    for pid, fdict in matches_by_pet.items():
+        output[pid] = sorted(fdict.values(), key=lambda r: r["score"], reverse=True)
+    return output
+
+
+def backfill_entity_references(person: dict[str, Any]) -> dict[str, Any]:
+    """Analyze any pending_analysis reference photos once required models are installed."""
+    pid = person["id"]
+    kind = person.get("kind", "person")
+    pdir = get_person_dir(pid)
+    ref_cache = get_person_ref_cache_path(pid)
+    emb_map = load_person_ref_embeddings(ref_cache)
+    photos = [dict(ph) for ph in person.get("photos", [])]
+
+    needs_work = any(
+        ph.get("pending_analysis") or "faces" not in ph or ph.get("filename") not in emb_map
+        for ph in photos
+        if ph.get("filename") and (pdir / ph["filename"]).exists()
+    )
+    if not needs_work:
+        return person
+
+    dirty = False
+    for ph in photos:
+        fname = ph.get("filename")
+        if not fname:
+            continue
+        fpath = pdir / fname
+        if not fpath.exists():
+            continue
+        if ph.get("pending_analysis") or "faces" not in ph or fname not in emb_map:
+            info = (
+                pet_engine.analyze_reference_pets(fpath)
+                if kind == "pet"
+                else engine.analyze_reference_faces(fpath)
+            )
+            ph["face_count"] = info["face_count"]
+            ph["faces"] = info["faces"]
+            ph["det_score"] = info["det_score"]
+            ph.pop("pending_analysis", None)
+            emb_map[fname] = info["embeddings"]
+            dirty = True
+
+    if dirty:
+        save_person_ref_embeddings(ref_cache, emb_map)
+
+    resolved, _ = (
+        resolve_pet_references(photos, emb_map)
+        if kind == "pet"
+        else resolve_person_references(photos, emb_map)
+    )
+    updated = save_person_photos(pid, resolved)
+    return updated or person
+
+
+def _merge_co_match_ids(raw_matches: dict[str, list[dict[str, Any]]]) -> None:
+    file_to_entities: dict[str, list[str]] = {}
+    for eid, rows in raw_matches.items():
+        for r in rows:
+            file_to_entities.setdefault(r["filename"], []).append(eid)
+    for eid, rows in raw_matches.items():
+        for r in rows:
+            r["co_match_ids"] = [other for other in file_to_entities.get(r["filename"], []) if other != eid]
+
+
+class JobState:
+    def __init__(self, job_id: str, event_id: str, mode: str, force_reindex: bool = False) -> None:
+        self.job_id = job_id
+        self.event_id = event_id
+        self.mode = mode  # "full" | "rematch"
+        self.force_reindex = force_reindex
+        self.status = "running"  # running | completed | cancelled | error
+        self.phase = "init"  # scrape | download | index | match | export | done
+        self.message = "Initialisation…"
+        self.current = 0
+        self.total = 0
+        self.error: str | None = None
+        self.results: dict[str, Any] | None = None
+        self.cancel_event = threading.Event()
+        self._subscribers: list[queue.Queue[dict[str, Any]]] = []
+        self._lock = threading.Lock()
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "event_id": self.event_id,
+            "mode": self.mode,
+            "status": self.status,
+            "phase": self.phase,
+            "message": self.message,
+            "current": self.current,
+            "total": self.total,
+            "error": self.error,
+        }
+
+    def update(
+        self,
+        *,
+        status: str | None = None,
+        phase: str | None = None,
+        message: str | None = None,
+        current: int | None = None,
+        total: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        with self._lock:
+            if status is not None:
+                self.status = status
+            if phase is not None:
+                self.phase = phase
+            if message is not None:
+                self.message = message
+            if current is not None:
+                self.current = current
+            if total is not None:
+                self.total = total
+            if error is not None:
+                self.error = error
+            snap = self.snapshot()
+            for q in list(self._subscribers):
+                try:
+                    q.put_nowait(snap)
+                except queue.Full:
+                    pass
+
+    def subscribe(self) -> queue.Queue[dict[str, Any]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=100)
+        with self._lock:
+            q.put_nowait(self.snapshot())
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+
+class PipelineManager:
+    def __init__(self) -> None:
+        self._jobs: dict[str, JobState] = {}
+        self._active_job_id: str | None = None
+        self._lock = threading.Lock()
+
+    def get_active_job_id(self) -> str | None:
+        with self._lock:
+            if self._active_job_id:
+                job = self._jobs.get(self._active_job_id)
+                if job and job.status == "running":
+                    return self._active_job_id
+                self._active_job_id = None
+            return None
+
+    def get_job(self, job_id: str) -> JobState | None:
+        return self._jobs.get(job_id)
+
+    def cancel_job(self, job_id: str) -> bool:
+        job = self._jobs.get(job_id)
+        if not job or job.status != "running":
+            return False
+        job.cancel_event.set()
+        job.update(message="Annulation en cours…")
+        return True
+
+    def start_job(self, event_id: str, mode: str = "full", force_reindex: bool = False) -> JobState:
+        with self._lock:
+            if self._active_job_id:
+                active = self._jobs.get(self._active_job_id)
+                if active and active.status == "running":
+                    raise RuntimeError("Une recherche est déjà en cours.")
+            job_id = f"job_{uuid.uuid4().hex[:10]}"
+            job = JobState(job_id, event_id, mode, force_reindex=force_reindex)
+            self._jobs[job_id] = job
+            self._active_job_id = job_id
+
+        t = threading.Thread(target=self._run_worker, args=(job,), daemon=True)
+        t.start()
+        return job
+
+    def _run_worker(self, job: JobState) -> None:
+        try:
+            event = get_event(job.event_id)
+            if not event:
+                raise ValueError("Événement introuvable.")
+
+            selected_ids: list[str] = event.get("selected_person_ids") or []
+            people = [p for pid in selected_ids if (p := get_person(pid)) is not None]
+            if not people:
+                raise ValueError("Sélectionnez au moins une personne ou un animal avec des photos de référence.")
+
+            settings = get_app_settings()
+            pet_variant = settings.get("pet_reid_variant", "base")
+            pet_engine.set_variant(pet_variant)
+
+            human_people = [p for p in people if p.get("kind", "person") == "person"]
+            pet_people = [p for p in people if p.get("kind") == "pet"]
+            include_humans = bool(human_people)
+            include_pets = bool(pet_people)
+
+            # Ensure ONLY models needed by selected entities are downloaded
+            needed_models: list[str] = []
+            if include_humans and not is_model_installed(HUMAN_MODEL_ID):
+                needed_models.append(HUMAN_MODEL_ID)
+            if include_pets:
+                reid_id = pet_reid_id_for_variant(pet_variant)
+                if not is_model_installed(PET_DETECTOR_ID):
+                    needed_models.append(PET_DETECTOR_ID)
+                if not is_model_installed(reid_id):
+                    needed_models.append(reid_id)
+            if needed_models:
+                job.update(phase="index", message="Téléchargement des modèles IA requis…", current=0, total=100)
+                model_manager.ensure_models_blocking(
+                    needed_models,
+                    on_progress=lambda snap: job.update(
+                        phase="index",
+                        message=f"Téléchargement modèles IA : {snap['overall_percent']:.0f} % ({snap['downloaded_mb']}/{snap['total_mb']} Mo)",
+                        current=int(snap["overall_percent"]),
+                        total=100,
+                    ),
+                )
+
+            # Backfill any pending reference photos once models are ready
+            people = [backfill_entity_references(p) for p in people]
+            human_people = [p for p in people if p.get("kind", "person") == "person"]
+            pet_people = [p for p in people if p.get("kind") == "pet"]
+
+            # 1. Resolve source photos
+            photo_map: dict[str, Path] = {}
+            source_type = event.get("source_type", "url")
+            source = (event.get("source") or "").strip()
+
+            if job.mode == "rematch":
+                if source_type == "folder" and source:
+                    local_paths = collect_local_images(source)
+                    photo_map = {p.name: p for p in local_paths}
+                else:
+                    photos_dir = get_event_photos_dir(event["id"])
+                    photo_map = {
+                        p.name: p
+                        for p in sorted(photos_dir.iterdir())
+                        if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part")
+                    }
+                emb_cache_path = get_event_embeddings_path(event["id"])
+                index_data = None if job.force_reindex else engine.load_index(emb_cache_path)
+                cached_modes = set(index_data.get("indexed_modes") or []) if index_data else set()
+                cached_pet_var = (index_data.get("pet_variant") or "base") if index_data else "base"
+                needs_bbox_refresh = bool(
+                    include_humans
+                    and index_data
+                    and index_data["face_embeddings"].shape[0] > 0
+                    and float(np.abs(index_data["face_bboxes"]).sum()) == 0.0
+                )
+                missing_mode = (
+                    (include_humans and "human" not in cached_modes)
+                    or (include_pets and ("pet" not in cached_modes or cached_pet_var != pet_variant))
+                )
+                if (job.force_reindex or index_data is None or needs_bbox_refresh or missing_mode) and photo_map:
+                    if job.force_reindex or needs_bbox_refresh:
+                        emb_cache_path.unlink(missing_ok=True)
+                    photo_list = list(photo_map.values())
+                    job.update(
+                        phase="index",
+                        message="Analyse IA depuis les photos en cache…",
+                        current=0,
+                        total=len(photo_list),
+                    )
+                    index_data = index_event_media(
+                        photo_list,
+                        emb_cache_path,
+                        include_humans=include_humans,
+                        include_pets=include_pets,
+                        pet_variant=pet_variant,
+                        force_reindex=bool(job.force_reindex or needs_bbox_refresh),
+                        on_progress=lambda cur, tot, name: job.update(
+                            phase="index",
+                            message=f"Analyse IA : {cur}/{tot} ({name})",
+                            current=cur,
+                            total=tot,
+                        ),
+                        cancel_event=job.cancel_event,
+                    )
+                    if job.cancel_event.is_set():
+                        job.update(status="cancelled", message="Recherche annulée (cache sauvegardé).")
+                        return
+                if not index_data or not photo_map:
+                    raise ValueError("Aucun cache disponible pour cet événement. Lancez d'abord une recherche complète.")
+            else:
+                if not source:
+                    raise ValueError("Veuillez renseigner l'URL du site ou le dossier source.")
+
+                if source_type == "folder":
+                    job.update(phase="scrape", message="Lecture du dossier local…", current=0, total=0)
+                    local_paths = collect_local_images(source)
+                    if not local_paths:
+                        raise ValueError("Aucune photo trouvée dans le dossier source.")
+                    photo_map = {p.name: p for p in local_paths}
+                else:
+                    known_subs = event.get("subgalleries") or []
+                    selected_subs = event.get("selected_subgalleries")
+                    if known_subs and isinstance(selected_subs, list) and len(selected_subs) == 0:
+                        raise ValueError("Aucune sous-galerie sélectionnée.")
+                    job.update(phase="scrape", message="Extraction des liens photos haute qualité…", current=0, total=0)
+                    urls, dl_session = extract_image_urls_with_session(
+                        source,
+                        access_code=event.get("access_code") or None,
+                        quality=event.get("selected_quality") or "best",
+                        subgalleries=selected_subs if (known_subs and selected_subs) else None,
+                    )
+                    if not urls:
+                        raise ValueError("Aucune photo haute qualité trouvée sur cette page.")
+                    if job.cancel_event.is_set():
+                        job.update(status="cancelled", message="Recherche annulée.")
+                        return
+
+                    job.update(
+                        phase="download",
+                        message=f"Téléchargement haute qualité ({len(urls)} photos)…",
+                        current=0,
+                        total=len(urls),
+                    )
+                    photos_dir = get_event_photos_dir(event["id"])
+                    downloaded = download_images(
+                        urls,
+                        photos_dir,
+                        max_workers=engine.hardware["download_workers"],
+                        on_progress=lambda cur, tot, name: job.update(
+                            phase="download",
+                            message=f"Téléchargement HD : {cur}/{tot} ({name})",
+                            current=cur,
+                            total=tot,
+                        ),
+                        cancel_event=job.cancel_event,
+                        session=dl_session,
+                    )
+                    if job.cancel_event.is_set():
+                        job.update(status="cancelled", message="Recherche annulée.")
+                        return
+                    if not downloaded:
+                        raise ValueError("Impossible de télécharger les photos depuis cette URL.")
+                    photo_map = {p.name: p for p in downloaded}
+
+                # 2. Index faces & pets (cached incrementally)
+                photo_list = list(photo_map.values())
+                job.update(
+                    phase="index",
+                    message="Chargement des modèles IA locaux…",
+                    current=0,
+                    total=len(photo_list),
+                )
+                index_data = index_event_media(
+                    photo_list,
+                    get_event_embeddings_path(event["id"]),
+                    include_humans=include_humans,
+                    include_pets=include_pets,
+                    pet_variant=pet_variant,
+                    on_progress=lambda cur, tot, name: job.update(
+                        phase="index",
+                        message=f"Analyse IA : {cur}/{tot} ({name})",
+                        current=cur,
+                        total=tot,
+                    ),
+                    cancel_event=job.cancel_event,
+                )
+                if job.cancel_event.is_set():
+                    job.update(status="cancelled", message="Recherche annulée (cache sauvegardé).")
+                    return
+
+            # 3. Encode references & match (humans first -> enables owner context for pets)
+            job.update(phase="match", message="Encodage des références et comparaison…", current=0, total=len(people))
+            people_vectors: dict[str, list] = {}
+            pet_refs: dict[str, dict[str, Any]] = {}
+            person_names: dict[str, str] = {}
+            all_owner_names: dict[str, str] = {p["id"]: p["name"] for p in people}
+
+            # Also include linked owners even if not exported directly? Only if selected; check all known humans if needed
+            for i, person in enumerate(people, start=1):
+                pdir = get_person_dir(person["id"])
+                ref_cache = get_person_ref_cache_path(person["id"])
+                if person.get("kind") == "pet":
+                    pref = pet_engine.build_pet_references_from_records(pdir, person.get("photos", []), ref_cache)
+                    if pref["vectors"]:
+                        pref["owner_person_ids"] = list(person.get("owner_person_ids") or [])
+                        pref["use_collar_cue"] = bool(person.get("use_collar_cue", True))
+                        pet_refs[person["id"]] = pref
+                        person_names[person["id"]] = person["name"]
+                else:
+                    vecs = engine.build_person_vectors_from_records(pdir, person.get("photos", []), ref_cache)
+                    if vecs:
+                        people_vectors[person["id"]] = vecs
+                        person_names[person["id"]] = person["name"]
+                job.update(phase="match", current=i, total=len(people))
+
+            if not people_vectors and not pet_refs:
+                raise ValueError("Aucun visage ni animal valide détecté dans les photos de référence sélectionnées.")
+
+            threshold = float(event.get("threshold", 0.42))
+            allowed_fnames = set(photo_map.keys())
+            raw_human_matches = (
+                match_people(
+                    index_data,
+                    people_vectors,
+                    threshold=threshold,
+                    allowed_filenames=allowed_fnames,
+                )
+                if people_vectors
+                else {}
+            )
+
+            # If a selected pet links to a human owner who wasn't selected for export, still use owner faces for context!
+            owner_context_matches = dict(raw_human_matches)
+            missing_owner_ids = {
+                oid
+                for pref in pet_refs.values()
+                for oid in (pref.get("owner_person_ids") or [])
+                if oid not in owner_context_matches
+            }
+            if missing_owner_ids and index_data["face_embeddings"].shape[0] > 0:
+                extra_vecs: dict[str, list] = {}
+                for oid in missing_owner_ids:
+                    op = get_person(oid)
+                    if op and op.get("kind", "person") == "person":
+                        op = backfill_entity_references(op)
+                        vecs = engine.build_person_vectors_from_records(
+                            get_person_dir(oid),
+                            op.get("photos", []),
+                            get_person_ref_cache_path(oid),
+                        )
+                        if vecs:
+                            extra_vecs[oid] = vecs
+                            all_owner_names[oid] = op["name"]
+                if extra_vecs:
+                    owner_context_matches.update(
+                        match_people(index_data, extra_vecs, threshold=threshold, allowed_filenames=allowed_fnames)
+                    )
+
+            pet_threshold = float(event.get("pet_threshold", 0.45))
+            raw_pet_matches = (
+                match_pets_with_context(
+                    index_data,
+                    pet_refs,
+                    owner_context_matches,
+                    all_owner_names,
+                    threshold=pet_threshold,
+                    allowed_filenames=allowed_fnames,
+                )
+                if pet_refs
+                else {}
+            )
+
+            raw_matches: dict[str, list[dict[str, Any]]] = {**raw_human_matches, **raw_pet_matches}
+            _merge_co_match_ids(raw_matches)
+
+            total_detected = int(index_data["face_embeddings"].shape[0]) + int(
+                index_data.get("pet_embeddings", np.zeros((0, 512), dtype=np.float32)).shape[0]
+            )
+
+            # 4. Export to <output_dir>/<event_name>/<person_name>/ with optional GPS EXIF
+            results = export_matches(
+                event=event,
+                person_names=person_names,
+                raw_matches=raw_matches,
+                photo_map=photo_map,
+                total_photos=len(photo_map),
+                total_faces=total_detected,
+                on_progress=lambda cur, tot, msg: job.update(
+                    phase="export",
+                    message=msg,
+                    current=cur,
+                    total=tot,
+                ),
+                cancel_event=job.cancel_event,
+            )
+
+            if job.cancel_event.is_set():
+                job.update(status="cancelled", message="Export annulé.")
+                return
+
+            save_event_results(event["id"], results)
+            update_event(event["id"], {"last_run_at": results["run_at"]})
+            job.results = results
+            total_hits = sum(len(p["matches"]) for p in results["people"].values())
+            job.update(
+                status="completed",
+                phase="done",
+                message=f"Terminé : {total_hits} correspondance(s) exportée(s).",
+                current=1,
+                total=1,
+            )
+        except Exception as exc:
+            job.update(status="error", error=str(exc), message=f"Erreur : {exc}")
+        finally:
+            with self._lock:
+                if self._active_job_id == job.job_id:
+                    self._active_job_id = None
+
+
+_BLUR_VARIANCE_THRESHOLD = 38.0
+_DUPLICATE_DHASH_MAX_DIST = 5
+
+
+def _get_oriented_size(img_path: Path) -> tuple[int, int]:
+    """Return display (width, height) honoring EXIF orientation without decoding pixels."""
+    with Image.open(img_path) as dim_im:
+        iw, ih = dim_im.size
+        try:
+            exif = dim_im.getexif()
+            orient = exif.get(274) if exif else None
+            if orient in (5, 6, 7, 8):
+                iw, ih = ih, iw
+        except Exception:
+            pass
+    return iw, ih
+
+
+def _compute_image_quality_metrics(img_path: Path) -> tuple[float, int]:
+    """
+    Compute (blur_variance, dhash_64) in one fast cross-platform pass.
+    Uses reduced JPEG decode for large images and np.fromfile + cv2.imdecode for Unicode paths.
+    """
+    try:
+        use_reduced = False
+        try:
+            with Image.open(img_path) as hdr:
+                fmt = (hdr.format or "").upper()
+                w, h = hdr.size
+                if fmt in ("JPEG", "MPO") and max(w, h) >= 2400:
+                    use_reduced = True
+        except Exception:
+            pass
+
+        raw = np.fromfile(str(img_path), dtype=np.uint8)
+        flag = cv2.IMREAD_REDUCED_GRAYSCALE_2 if use_reduced else cv2.IMREAD_GRAYSCALE
+        img = cv2.imdecode(raw, flag)
+        if img is None or img.size == 0:
+            with Image.open(img_path) as pil_im:
+                img = np.asarray(pil_im.convert("L"))
+    except Exception:
+        return (999.0, 0)
+
+    h, w = img.shape[:2]
+    max_side = max(h, w)
+    if max_side > 360:
+        scale = 360.0 / max_side
+        small = cv2.resize(img, (max(8, int(w * scale)), max(8, int(h * scale))), interpolation=cv2.INTER_AREA)
+    else:
+        small = img
+    blur_var = float(cv2.Laplacian(small, cv2.CV_64F).var())
+
+    # 9x8 dHash -> 64-bit integer
+    hash_img = cv2.resize(small, (9, 8), interpolation=cv2.INTER_AREA)
+    diff = hash_img[:, 1:] > hash_img[:, :-1]
+    dhash = 0
+    for bit_idx, val in enumerate(diff.flatten()):
+        if val:
+            dhash |= 1 << bit_idx
+    return (blur_var, dhash)
+
+
+def _filter_person_matches(
+    rows: list[dict[str, Any]],
+    photo_map: dict[str, Path],
+    metrics_cache: dict[str, tuple[float, int]],
+    *,
+    filter_blurry: bool,
+    filter_duplicates: bool,
+) -> tuple[list[dict[str, Any]], int, int]:
+    if not rows or (not filter_blurry and not filter_duplicates):
+        return rows, 0, 0
+
+    def metrics_for(fname: str) -> tuple[float, int]:
+        if fname not in metrics_cache:
+            src = photo_map.get(fname)
+            if src and src.exists():
+                metrics_cache[fname] = _compute_image_quality_metrics(src)
+            else:
+                metrics_cache[fname] = (999.0, 0)
+        return metrics_cache[fname]
+
+    kept_after_blur: list[dict[str, Any]] = []
+    blur_dropped = 0
+    for r in rows:
+        fname = r["filename"]
+        blur_var, _ = metrics_for(fname)
+        if filter_blurry and blur_var < _BLUR_VARIANCE_THRESHOLD:
+            blur_dropped += 1
+            continue
+        kept_after_blur.append(r)
+
+    if not filter_duplicates:
+        return kept_after_blur, blur_dropped, 0
+
+    # Group burst near-duplicates by perceptual dHash and keep the highest quality/confidence shot
+    # Sort descending by composite quality so best shot becomes canonical anchor first
+    def rank_key(r: dict[str, Any]) -> tuple[float, float]:
+        bvar, _ = metrics_for(r["filename"])
+        return (float(r.get("score", 0.0)), min(bvar, 500.0))
+
+    candidates = sorted(kept_after_blur, key=rank_key, reverse=True)
+    chosen_hashes: list[int] = []
+    chosen_names: set[str] = set()
+    dup_dropped = 0
+    for r in candidates:
+        _, dhash = metrics_for(r["filename"])
+        if dhash != 0 and any((dhash ^ ch).bit_count() <= _DUPLICATE_DHASH_MAX_DIST for ch in chosen_hashes):
+            dup_dropped += 1
+            continue
+        chosen_hashes.append(dhash)
+        chosen_names.add(r["filename"])
+
+    # Restore original ordering among chosen items
+    final_rows = [r for r in kept_after_blur if r["filename"] in chosen_names]
+    return final_rows, blur_dropped, dup_dropped
+
+
+def export_matches(
+    *,
+    event: dict[str, Any],
+    person_names: dict[str, str],
+    raw_matches: dict[str, list[dict[str, Any]]],
+    photo_map: dict[str, Path],
+    total_photos: int,
+    total_faces: int,
+    on_progress=None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """
+    Copy matched high-res photos into <output_dir>/<event_name>/<person_name>/.
+    If a photo matches multiple people, it is copied into EVERY matched person's folder.
+    Safely removes previously Focal-exported files that no longer match.
+    """
+    output_base = Path(event["output_dir"]).expanduser()
+    event_folder = output_base / sanitize_folder_name(event["name"], fallback="Evenement")
+    loc = event.get("location") or {}
+    lat = loc.get("lat")
+    lon = loc.get("lon")
+    apply_gps = bool(loc.get("apply_if_missing", True))
+    gps_mode = loc.get("gps_mode") if loc.get("gps_mode") in ("hybrid", "overwrite") else "hybrid"
+    date_config = event.get("date_config") or None
+
+    photo_order = {fname: idx for idx, fname in enumerate(photo_map.keys())}
+    photo_count = max(len(photo_map), 1)
+
+    prev_results = load_event_results(event["id"]) or {}
+    prev_people = prev_results.get("people") or {}
+
+    filter_blurry = bool(event.get("filter_blurry", False))
+    filter_duplicates = bool(event.get("filter_duplicates", False))
+    metrics_cache: dict[str, tuple[float, int]] = {}
+    if filter_blurry or filter_duplicates:
+        unique_q_files = {
+            r["filename"]: photo_map[r["filename"]]
+            for pid in person_names
+            for r in raw_matches.get(pid, [])
+            if r.get("filename") in photo_map and photo_map[r["filename"]].exists()
+        }
+        if len(unique_q_files) > 1:
+            q_workers = max(2, min(engine.hardware.get("decode_workers", 4), len(unique_q_files)))
+            with ThreadPoolExecutor(max_workers=q_workers) as pool:
+                futs = {pool.submit(_compute_image_quality_metrics, p): fn for fn, p in unique_q_files.items()}
+                for fut in as_completed(futs):
+                    metrics_cache[futs[fut]] = fut.result()
+
+    filtered_blur_files: set[str] = set()
+    filtered_dup_files: set[str] = set()
+
+    filtered_raw: dict[str, list[dict[str, Any]]] = {}
+    for pid in person_names:
+        rows_in = raw_matches.get(pid, [])
+        kept, n_blur, n_dup = _filter_person_matches(
+            rows_in,
+            photo_map,
+            metrics_cache,
+            filter_blurry=filter_blurry,
+            filter_duplicates=filter_duplicates,
+        )
+        filtered_raw[pid] = kept
+        if n_blur > 0 or n_dup > 0:
+            kept_set = {r["filename"] for r in kept}
+            for r in rows_in:
+                fn = r["filename"]
+                if fn not in kept_set:
+                    bvar, _ = metrics_cache.get(fn, (999.0, 0))
+                    if filter_blurry and bvar < _BLUR_VARIANCE_THRESHOLD:
+                        filtered_blur_files.add(fn)
+                    else:
+                        filtered_dup_files.add(fn)
+
+    # Precompute EXIF metadata plan once per unique matched filename (avoids redundant EXIF loads on shared photos)
+    unique_plans: dict[str, dict[str, Any]] = {}
+    unique_fnames: dict[str, Path] = {}
+    for pid in person_names:
+        for r in filtered_raw.get(pid, []):
+            fn = r["filename"]
+            src = photo_map.get(fn)
+            if src and src.exists() and fn not in unique_fnames:
+                unique_fnames[fn] = src
+
+    export_workers = max(2, min(engine.hardware.get("export_workers", 4), max(1, len(unique_fnames))))
+    if unique_fnames:
+        with ThreadPoolExecutor(max_workers=export_workers) as pool:
+            plan_futs = {
+                pool.submit(
+                    prepare_metadata_plan,
+                    src,
+                    lat=lat,
+                    lon=lon,
+                    apply_gps_if_missing=apply_gps,
+                    gps_mode=gps_mode,
+                    date_config=date_config,
+                    photo_index=photo_order.get(fn, 0),
+                    total_photos=photo_count,
+                ): fn
+                for fn, src in unique_fnames.items()
+            }
+            for fut in as_completed(plan_futs):
+                unique_plans[plan_futs[fut]] = fut.result()
+
+    total_ops = sum(len(rows) for rows in filtered_raw.values())
+    done_ops = 0
+    progress_lock = threading.Lock()
+    size_cache: dict[str, tuple[int, int]] = {}
+
+    unique_meta: dict[str, dict[str, Any]] = {}
+    people_results: dict[str, Any] = {}
+
+    def _export_one_row(person_name: str, person_dir: Path, r: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        nonlocal done_ops
+        if cancel_event and cancel_event.is_set():
+            return None
+        fname = r["filename"]
+        src = unique_fnames.get(fname)
+        plan = unique_plans.get(fname)
+        if not src or plan is None:
+            return None
+        dst = person_dir / fname
+        meta = write_prepared_metadata(src, dst, plan)
+        shared_names = [person_names[cid] for cid in r.get("co_match_ids", []) if cid in person_names]
+
+        bbox_norm: list[float] | None = None
+        precomputed_bn = r.get("bbox_norm")
+        if isinstance(precomputed_bn, (list, tuple)) and len(precomputed_bn) == 4:
+            if float(precomputed_bn[2]) > float(precomputed_bn[0]) and float(precomputed_bn[3]) > float(precomputed_bn[1]):
+                bbox_norm = [round(float(v), 4) for v in precomputed_bn]
+        if bbox_norm is None:
+            raw_bbox = r.get("bbox")
+            if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+                try:
+                    if fname not in size_cache:
+                        size_cache[fname] = _get_oriented_size(src)
+                    iw, ih = size_cache[fname]
+                    if iw > 0 and ih > 0:
+                        x1 = max(0.0, min(1.0, float(raw_bbox[0]) / iw))
+                        y1 = max(0.0, min(1.0, float(raw_bbox[1]) / ih))
+                        x2 = max(0.0, min(1.0, float(raw_bbox[2]) / iw))
+                        y2 = max(0.0, min(1.0, float(raw_bbox[3]) / ih))
+                        if x2 > x1 and y2 > y1:
+                            bbox_norm = [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
+                except Exception:
+                    bbox_norm = None
+
+        match_entry: dict[str, Any] = {
+            "filename": fname,
+            "score": r["score"],
+            "gps_status": meta["gps_status"],
+            "date_status": meta["date_status"],
+            "exif_datetime": meta["exif_datetime"],
+            "output_path": str(dst),
+            "shared_with": shared_names,
+        }
+        if bbox_norm is not None:
+            match_entry["bbox_norm"] = bbox_norm
+        if r.get("match_reason"):
+            match_entry["match_reason"] = r["match_reason"]
+        if r.get("matched_owners"):
+            match_entry["matched_owners"] = list(r["matched_owners"])
+
+        with progress_lock:
+            done_ops += 1
+            if on_progress:
+                on_progress(done_ops, max(total_ops, 1), f"Export {person_name} : {fname}")
+
+        return match_entry, {
+            "gps_status": meta["gps_status"],
+            "date_status": meta["date_status"],
+            "shared": bool(shared_names),
+        }
+
+    for pid, person_name in person_names.items():
+        rows = filtered_raw.get(pid, [])
+        person_dir = event_folder / sanitize_folder_name(person_name, fallback="Personne")
+
+        # Clean only previously exported files by Focal that are no longer in current matches
+        new_filenames = {r["filename"] for r in rows}
+        prev_exported = prev_people.get(pid, {}).get("exported_filenames") or []
+        if person_dir.exists():
+            for old_fname in prev_exported:
+                if old_fname not in new_filenames:
+                    stale = person_dir / old_fname
+                    if stale.exists() and stale.is_file():
+                        stale.unlink(missing_ok=True)
+
+        valid_rows = [r for r in rows if r["filename"] in unique_fnames]
+        if valid_rows and not (cancel_event and cancel_event.is_set()):
+            person_dir.mkdir(parents=True, exist_ok=True)
+
+        exported_matches = []
+        exported_filenames = []
+        if valid_rows:
+            if len(valid_rows) == 1:
+                ordered_results = [_export_one_row(person_name, person_dir, valid_rows[0])]
+            else:
+                ordered_results = [None] * len(valid_rows)
+                with ThreadPoolExecutor(max_workers=min(export_workers, len(valid_rows))) as pool:
+                    fut_to_idx = {
+                        pool.submit(_export_one_row, person_name, person_dir, r): i
+                        for i, r in enumerate(valid_rows)
+                    }
+                    for fut in as_completed(fut_to_idx):
+                        ordered_results[fut_to_idx[fut]] = fut.result()
+
+            for item in ordered_results:
+                if item is None:
+                    continue
+                match_entry, u_meta = item
+                fname = match_entry["filename"]
+                unique_meta.setdefault(fname, u_meta)
+                exported_matches.append(match_entry)
+                exported_filenames.append(fname)
+
+        if person_dir.exists() and not any(person_dir.iterdir()):
+            person_dir.rmdir()
+
+        people_results[pid] = {
+            "person_id": pid,
+            "person_name": person_name,
+            "folder_path": str(person_dir) if exported_filenames else "",
+            "matches": exported_matches,
+            "exported_filenames": exported_filenames,
+        }
+
+    if event_folder.exists() and not any(event_folder.iterdir()):
+        event_folder.rmdir()
+
+    # Build rich metadata recap across all unique matched photos
+    gps_counts = {"injected": 0, "overwritten": 0, "kept_existing": 0, "skipped": 0}
+    date_counts = {"kept_existing": 0, "date_fixed_time_kept": 0, "date_interpolated": 0, "skipped": 0}
+    shared_unique = 0
+    for um in unique_meta.values():
+        gs = um["gps_status"]
+        if gs in gps_counts:
+            gps_counts[gs] += 1
+        ds = um["date_status"]
+        if ds in date_counts:
+            date_counts[ds] += 1
+        if um["shared"]:
+            shared_unique += 1
+
+    gps_applied = gps_counts["injected"] + gps_counts["overwritten"]
+    gps_enabled = bool(apply_gps and lat is not None and lon is not None)
+    if not gps_enabled:
+        gps_outcome = "disabled"
+    elif gps_applied > 0 and gps_counts["kept_existing"] > 0:
+        gps_outcome = "hybrid"
+    elif gps_applied > 0:
+        gps_outcome = "from_settings"
+    elif gps_counts["kept_existing"] > 0:
+        gps_outcome = "from_photos"
+    else:
+        gps_outcome = "disabled"
+
+    date_enabled = bool(date_config and date_config.get("enabled") and date_config.get("start_date"))
+    date_applied = date_counts["date_fixed_time_kept"] + date_counts["date_interpolated"]
+    if not date_enabled:
+        date_outcome = "disabled"
+    elif date_applied > 0 and date_counts["kept_existing"] > 0:
+        date_outcome = "hybrid"
+    elif date_applied > 0:
+        date_outcome = "from_settings"
+    elif date_counts["kept_existing"] > 0:
+        date_outcome = "from_photos"
+    else:
+        date_outcome = "disabled"
+
+    date_window = ""
+    if date_enabled and date_config:
+        sd = date_config.get("start_date", "")
+        st = date_config.get("start_time", "20:00")
+        ed = date_config.get("end_date") or sd
+        et = date_config.get("end_time", st)
+        date_window = f"{sd} {st} → {ed} {et}"
+
+    metadata_summary = {
+        "unique_matched_photos": len(unique_meta),
+        "total_exported_copies": sum(len(p["matches"]) for p in people_results.values()),
+        "shared_photos": shared_unique,
+        "filtered_blurry": len(filtered_blur_files),
+        "filtered_duplicates": len(filtered_dup_files),
+        "gps": {
+            "enabled": gps_enabled,
+            "mode": gps_mode,
+            "configured_label": (loc.get("label") or "").strip(),
+            "injected": gps_counts["injected"],
+            "overwritten": gps_counts["overwritten"],
+            "kept_existing": gps_counts["kept_existing"],
+            "skipped": gps_counts["skipped"],
+            "outcome": gps_outcome,
+        },
+        "date": {
+            "enabled": date_enabled,
+            "mode": (date_config or {}).get("mode", "fix_missing_or_suspect"),
+            "configured_window": date_window,
+            "kept_existing": date_counts["kept_existing"],
+            "fixed_time_kept": date_counts["date_fixed_time_kept"],
+            "interpolated": date_counts["date_interpolated"],
+            "skipped": date_counts["skipped"],
+            "outcome": date_outcome,
+        },
+    }
+
+    return {
+        "event_id": event["id"],
+        "event_name": event["name"],
+        "event_folder": str(event_folder),
+        "threshold": float(event.get("threshold", 0.42)),
+        "pet_threshold": float(event.get("pet_threshold", 0.45)),
+        "total_photos": total_photos,
+        "total_faces": total_faces,
+        "run_at": now_iso(),
+        "metadata_summary": metadata_summary,
+        "people": people_results,
+    }
+
+
+pipeline = PipelineManager()

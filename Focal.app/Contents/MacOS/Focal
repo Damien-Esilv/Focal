@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CANDIDATE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+CONFIG_FILE="$HOME/.config/focal/root"
+
+if [ -f "$CANDIDATE_DIR/app.py" ]; then
+  PROJECT_DIR="$CANDIDATE_DIR"
+  mkdir -p "$(dirname "$CONFIG_FILE")"
+  printf '%s' "$PROJECT_DIR" >"$CONFIG_FILE"
+elif [ -f "$CONFIG_FILE" ] && [ -f "$(cat "$CONFIG_FILE")/app.py" ]; then
+  PROJECT_DIR="$(cat "$CONFIG_FILE")"
+else
+  /usr/bin/osascript -e 'display alert "Focal" message "Project folder not found (app.py missing). Keep Focal.app inside the repository folder at least once before moving it to Applications." as critical'
+  exit 1
+fi
+
+PORT="${PORT:-8765}"
+URL="http://127.0.0.1:${PORT}"
+
+if /usr/bin/curl -sSf "${URL}/api/status" >/dev/null 2>&1; then
+  if [ "${NO_OPEN:-0}" != "1" ]; then
+    /usr/bin/open "$URL"
+  fi
+  exit 0
+fi
+
+if [ ! -x "$PROJECT_DIR/.venv/bin/uvicorn" ]; then
+  /usr/bin/osascript -e 'display alert "Focal" message "Virtual environment (.venv) not found. Run ./install.sh in the Focal folder first." as critical'
+  exit 1
+fi
+
+mkdir -p "$PROJECT_DIR/data"
+cd "$PROJECT_DIR"
+
+nohup "$PROJECT_DIR/.venv/bin/uvicorn" app:app --host 127.0.0.1 --port "$PORT" \
+  >>"$PROJECT_DIR/data/server.log" 2>&1 </dev/null &
+SERVER_PID=$!
+echo "$SERVER_PID" >"$PROJECT_DIR/data/server.pid"
+
+for _ in $(seq 1 50); do
+  if /usr/bin/curl -sSf "${URL}/api/status" >/dev/null 2>&1; then
+    if [ "${NO_OPEN:-0}" != "1" ]; then
+      /usr/bin/open "$URL"
+    fi
+    exit 0
+  fi
+  sleep 0.3
+done
+
+/usr/bin/osascript -e 'display alert "Focal" message "Local server timed out while starting. Check data/server.log." as warning'
+exit 1

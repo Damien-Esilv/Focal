@@ -1,0 +1,12 @@
+.venv/
+data/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
+Desktop.ini
+.env
+*.log
+*.lnk
+Launch Focal.desktop

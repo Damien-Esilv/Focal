@@ -1,0 +1,60 @@
+/* ============================================================
+   SINGLE SOURCE OF TRUTH — DESIGN TOKENS
+   Change any color, font, radius, or easing curve here to
+   update the entire Focal interface automatically.
+   ============================================================ */
+
+@property --sweep-angle {
+  syntax: "<angle>";
+  initial-value: 110deg;
+  inherits: false;
+}
+
+:root {
+  /* Core Palette (Think Company inspired) */
+  --color-navy: #031B36;
+  --color-navy-deep: #0B2C52;
+  --color-navy-darkest: #020F21;
+  --color-accent: #FF2C17;
+  --color-accent-bright: #FF3B28;
+  --color-accent-soft-text: #FF8E82;
+  --color-accent-tint-text: #FFD8D3;
+  --color-warning: #FFB347;
+  --color-warning-text: #FFE2B3;
+  --color-paper: #FDFFEE;
+  --color-offwhite: #F2F5F2;
+  --color-white: #FFFFFF;
+  --color-ink: #2D2D2D;
+  --color-rose: #FFE8F8;
+  --color-aqua: #B6FFFF;
+
+  /* Semantic Surfaces & Borders */
+  --surface-dark-glass: rgba(11, 44, 82, 0.45);
+  --surface-dark-glass-strong: rgba(11, 44, 82, 0.72);
+  --surface-dark-subtle: rgba(253, 255, 238, 0.08);
+  --surface-light-subtle: rgba(11, 44, 82, 0.06);
+  --border-dark: rgba(253, 255, 238, 0.14);
+  --border-dark-strong: rgba(253, 255, 238, 0.28);
+  --border-light: rgba(11, 44, 82, 0.14);
+  --border-light-strong: rgba(11, 44, 82, 0.28);
+
+  /* Typography (Geist Sans + DM Sans only) */
+  --font-display: "Geist", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-body: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+
+  /* Radii */
+  --radius-tag: 4px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-pill: 999px;
+
+  /* Motion */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-wipe: cubic-bezier(0.83, 0, 0.17, 1);
+
+  /* Layout Scale */
+  --gutter: clamp(1.25rem, 0.32rem + 2.98vw, 3rem);
+  --container-max: 1240px;
+}

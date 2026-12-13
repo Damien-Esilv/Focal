@@ -1,0 +1,164 @@
+/* Focal — Wizard Bootstrapper & Global Shortcuts */
+(() => {
+  const FA = window.FocalApp;
+  const { $, state, showToast, updateAllSliders, setServerOnline, goToStep, setDrawerOpen, updateModelStatus } = FA;
+  const { t, setLang, applyStaticTranslations } = window.I18N;
+  const { request: api, initHeartbeat } = window.FFApi;
+
+  async function refreshAll() {
+    const [events, people, settings] = await Promise.all([
+      api("/api/events"),
+      api("/api/people"),
+      api("/api/settings").catch(() => ({ auto_clear_cache_on_exit: true })),
+    ]);
+    state.events = events;
+    state.people = people;
+    const autoClearEl = $("setting-auto-clear-cache");
+    const modalAutoClearEl = $("modal-auto-clear-cache");
+    if (settings) {
+      const autoOn = settings.auto_clear_cache_on_exit !== false;
+      if (autoClearEl) autoClearEl.checked = autoOn;
+      if (modalAutoClearEl) modalAutoClearEl.checked = autoOn;
+    }
+    if (!state.activeEventId || !state.events.some((e) => e.id === state.activeEventId)) {
+      state.activeEventId = state.events[0] ? state.events[0].id : null;
+    }
+    FA.renderEventList();
+    FA.renderActiveEventForm();
+    FA.renderPeople();
+    await FA.loadResultsForActiveEvent();
+  }
+
+  function rerenderForLanguage() {
+    applyStaticTranslations();
+    setServerOnline(state.serverOnline);
+    updateModelStatus(state.lastModelStatus);
+    FA.renderEventList();
+    FA.renderActiveEventForm();
+    FA.renderPeople();
+    FA.renderCacheStats();
+    FA.renderResults();
+    FA.updateDropLabel();
+    FA.renderNewPetOwners();
+    if (!$("settings-modal").classList.contains("hidden")) FA.renderSettingsModal();
+    if (state.activeModelDlTask) FA.renderModelDownloadWidget(state.activeModelDlTask);
+    requestAnimationFrame(updateAllSliders);
+  }
+
+  async function handleStopServer() {
+    if (!confirm(t("confirm_stop_server"))) return;
+    try {
+      await api("/api/shutdown", { method: "POST" });
+      setDrawerOpen(false);
+      setServerOnline(false);
+      showToast(t("server_stopped"));
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  function bindGlobalHandlers() {
+    document.querySelectorAll("[data-goto-step]").forEach((btn) => {
+      btn.addEventListener("click", () => goToStep(btn.dataset.gotoStep));
+    });
+    $("btn-brand-home").addEventListener("click", () => goToStep(1));
+
+    document.querySelectorAll(".lang-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setLang(btn.dataset.lang);
+        rerenderForLanguage();
+      });
+    });
+
+    $("btn-drawer-toggle").addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
+    $("btn-hero-switch-event").addEventListener("click", () => setDrawerOpen(true));
+    $("drawer-backdrop").addEventListener("click", () => setDrawerOpen(false));
+    $("btn-stop-server").addEventListener("click", handleStopServer);
+
+    document.querySelectorAll(".info-tip-btn").forEach((tipBtn) => {
+      tipBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const wrap = tipBtn.closest(".info-tip-wrap");
+        if (!wrap) return;
+        const willOpen = !wrap.classList.contains("is-open");
+        document.querySelectorAll(".info-tip-wrap.is-open").forEach((w) => w.classList.remove("is-open"));
+        wrap.classList.toggle("is-open", willOpen);
+      });
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".event-menu-wrap")) FA.closeAllEventMenus();
+      if (!e.target.closest("#results-tags-wrap")) FA.closeResultsTagsMenu();
+      if (!e.target.closest(".info-tip-wrap")) {
+        document.querySelectorAll(".info-tip-wrap.is-open").forEach((w) => w.classList.remove("is-open"));
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : "";
+      const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable);
+      const lightboxOpen = !$("lightbox").classList.contains("hidden");
+
+      if (e.key === "Escape") {
+        FA.closeAllEventMenus();
+        FA.closeResultsTagsMenu();
+        document.querySelectorAll(".info-tip-wrap.is-open").forEach((w) => w.classList.remove("is-open"));
+        FA.closeSettingsModal();
+        FA.closeAccessModal();
+        FA.closeLightbox();
+        if (state.drawerOpen) setDrawerOpen(false);
+        return;
+      }
+      if (!lightboxOpen || isTyping) return;
+
+      if (e.key === "ArrowLeft") {
+        FA.stepLightbox(-1);
+      } else if (e.key === "ArrowRight") {
+        FA.stepLightbox(1);
+      } else if (e.key === "z" || e.key === "Z") {
+        if (!$("lightbox-zoom-face").classList.contains("hidden")) $("lightbox-zoom-face").click();
+      } else if (e.key === "b" || e.key === "B") {
+        if (state.lightboxMode === "results" && !$("lightbox-toggle-box").classList.contains("hidden")) $("lightbox-toggle-box").click();
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        if (!$("lightbox-remove").classList.contains("hidden")) {
+          e.preventDefault();
+          FA.handleLightboxRemove();
+        }
+      }
+    });
+  }
+
+  async function init() {
+    initHeartbeat((online) => setServerOnline(online));
+    applyStaticTranslations();
+    setServerOnline(true);
+    FA.bindEventsHandlers();
+    FA.bindPeopleLightboxHandlers();
+    FA.bindResultsHandlers();
+    FA.bindModelsHandlers();
+    bindGlobalHandlers();
+    window.addEventListener("resize", updateAllSliders);
+    const [, status] = await Promise.all([refreshAll(), api("/api/status")]);
+    if (status && status.default_output_dir) {
+      state.defaultOutputDir = status.default_output_dir;
+      $("ev-output-dir").placeholder = state.defaultOutputDir;
+      FA.renderActiveEventForm();
+    }
+    updateModelStatus(status.model);
+    if (status.models) {
+      state.modelsStatus = status.models;
+      if (status.models.active_download && status.models.active_download.task_id) {
+        FA.attachModelDownloadStream(status.models.active_download.task_id);
+      }
+    }
+    if (status.active_job_id) {
+      goToStep(4);
+      FA.attachJobStream(status.active_job_id);
+    }
+    requestAnimationFrame(updateAllSliders);
+  }
+
+  FA.refreshAll = refreshAll;
+
+  init().catch((err) => showToast(err.message, true));
+})();

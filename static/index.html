@@ -1,0 +1,875 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Focal — Local AI Photo Studio</title>
+  <link rel="shortcut icon" href="/favicon.ico?v=3" />
+  <link rel="icon" href="/favicon.ico?v=3" sizes="any" />
+  <link rel="icon" type="image/png" href="/assets/logo.png?v=3" sizes="32x32" />
+  <link rel="icon" type="image/png" href="/assets/logo.png?v=3" sizes="512x512" />
+  <link rel="apple-touch-icon" href="/assets/logo.png?v=3" />
+  <link rel="stylesheet" href="/static/css/fonts.css" />
+  <link rel="stylesheet" href="/static/css/tokens.css" />
+  <link rel="stylesheet" href="/static/css/components/shell.css" />
+  <link rel="stylesheet" href="/static/css/components/results.css" />
+  <link rel="stylesheet" href="/static/css/components/models_pets.css" />
+  <link rel="stylesheet" href="/static/css/layout.css" />
+</head>
+<body data-active-step="1">
+  <!-- GPU WebGL Stippled Nebula & High-ISO Night-Photo Grain Canvas -->
+  <canvas id="nebula-canvas" class="nebula-canvas" aria-hidden="true"></canvas>
+  <!-- Film Grain Fallback & Light-Step Paper Texture -->
+  <div class="grain-overlay" aria-hidden="true"></div>
+
+  <!-- Floating Header Overlays (No Solid Top Bar) -->
+  <header class="site-header" id="site-header">
+    <div class="header-inner">
+      <div class="header-left">
+        <button type="button" class="header-brand" id="btn-brand-home" aria-label="Focal">
+          <span class="brand-wordmark">
+            <span>Focal</span>
+          </span>
+        </button>
+        <div class="server-pill" id="server-pill">
+          <span class="server-dot" aria-hidden="true"></span>
+          <span id="server-status-text" data-i18n="server_running">Server running</span>
+        </div>
+      </div>
+
+      <!-- 4-Step Wizard Indicator with Sliding Pill -->
+      <nav class="step-nav" id="step-nav" aria-label="Steps">
+        <span class="step-slider" id="step-slider" aria-hidden="true"></span>
+        <button type="button" class="step-pill active" data-goto-step="1">
+          <span class="step-num">01</span>
+          <span data-i18n="step_source">Source</span>
+        </button>
+        <button type="button" class="step-pill" data-goto-step="2">
+          <span class="step-num">02</span>
+          <span data-i18n="nav_people">People</span>
+          <span id="tab-people-count" class="step-badge">0</span>
+        </button>
+        <button type="button" class="step-pill" data-goto-step="3">
+          <span class="step-num">03</span>
+          <span data-i18n="nav_settings">Settings</span>
+        </button>
+        <button type="button" class="step-pill" data-goto-step="4">
+          <span class="step-num">04</span>
+          <span data-i18n="nav_results">Results</span>
+          <span id="tab-matches-count" class="step-badge">0</span>
+        </button>
+      </nav>
+
+      <div class="header-controls">
+        <div class="lang-switch" id="lang-switch" role="group" aria-label="Language">
+          <span class="lang-slider" id="lang-slider" aria-hidden="true"></span>
+          <button type="button" class="lang-btn" data-lang="en">EN</button>
+          <button type="button" class="lang-btn" data-lang="fr">FR</button>
+        </div>
+        <button
+          id="btn-drawer-toggle"
+          class="menu-toggle"
+          type="button"
+          aria-expanded="false"
+          aria-controls="events-drawer"
+          data-i18n-title="title_events_drawer"
+          title="Events &amp; Controls"
+        >
+          <span class="menu-bars" aria-hidden="true">
+            <span></span>
+            <span></span>
+            <span></span>
+          </span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Slide-Over Events Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="events-drawer" class="events-drawer" aria-hidden="true" aria-label="Events">
+    <div class="drawer-head">
+      <div>
+        <span class="kicker kicker-light" data-i18n="events_eyebrow">Events</span>
+        <h2 class="drawer-title" data-i18n="drawer_title">Your events</h2>
+      </div>
+      <button id="btn-new-event" class="btn-wipe btn-wipe-red btn-sm" type="button">
+        <span class="btn-label" data-i18n="btn_new_event">+ New</span>
+      </button>
+    </div>
+
+    <ul id="event-list" class="event-list" role="listbox" aria-label="Events"></ul>
+
+    <div class="drawer-footer">
+      <button id="btn-open-settings" class="btn-outline-light btn-drawer-settings" type="button" data-i18n="btn_open_settings">Settings &amp; AI Models</button>
+      <button id="btn-stop-server" class="btn-stop-server" type="button" data-i18n="btn_stop_server">Stop server</button>
+    </div>
+  </aside>
+
+  <!-- Server Stopped Feedback Banner -->
+  <div id="server-offline-banner" class="server-offline-banner hidden" role="alert">
+    <span class="dot dot-red" aria-hidden="true"></span>
+    <span data-i18n="server_stopped_banner">Local server stopped. You can close this tab or relaunch Focal.app anytime.</span>
+  </div>
+
+  <!-- WIZARD VIEWS -->
+  <main class="wizard-main">
+    <!-- ============================================================
+         STEP 1: SOURCE (FULL-VIEWPORT MIDNIGHT NAVY + FILM GRAIN)
+         ============================================================ -->
+    <section class="wizard-step active step-theme-navy" data-step="1" id="step-1">
+      <div class="ambient-cloud ambient-cloud-tl" aria-hidden="true"></div>
+      <div class="ambient-cloud ambient-cloud-br" aria-hidden="true"></div>
+      <div class="hero-glow" aria-hidden="true"></div>
+      <div class="container hero-stage">
+        <div class="hero-top-meta">
+          <button id="btn-hero-switch-event" class="event-switcher-pill" type="button">
+            <span class="dot dot-red"></span>
+            <span id="hero-event-pill-label">Your Project</span>
+            <span class="pill-arrow" aria-hidden="true">▾</span>
+          </button>
+        </div>
+
+        <h1 class="hero-headline">
+          <span id="active-event-heading" class="hero-line-primary">Your Project</span>
+          <span class="hero-line-accent" data-i18n="hero_headline_accent">Find your people.</span>
+        </h1>
+
+        <p class="hero-intro" data-i18n="hero_subtitle">
+          Paste any event gallery link or pick a local folder. Local AI detects every face privately on your machine and sorts photos into dedicated folders.
+        </p>
+
+        <!-- Source Mode Toggle -->
+        <div class="hero-mode-row">
+          <div class="segmented-frosted" id="source-segmented" role="radiogroup">
+            <span class="seg-slider" id="seg-slider" aria-hidden="true"></span>
+            <button type="button" class="seg-btn active" data-source-type="url" data-i18n="source_type_url">Website (URL)</button>
+            <button type="button" class="seg-btn" data-source-type="folder" data-i18n="source_type_folder">Local folder</button>
+          </div>
+          <span id="run-selection-summary" class="hero-selection-hint"></span>
+        </div>
+
+        <!-- Signature Translucent Frosted Pill Bar -->
+        <div class="frosted-pill-wrap">
+          <div class="frosted-pill">
+            <label class="sr-only" for="hero-source-input" data-i18n="label_source_url">Photo gallery URL</label>
+            <input
+              id="hero-source-input"
+              type="text"
+              class="frosted-input"
+              data-i18n-placeholder="ph_hero_source"
+              placeholder="Paste a gallery URL (https://…) or choose a local folder"
+            />
+            <div class="frosted-actions">
+              <button id="btn-hero-pick-folder" class="btn-ghost-light hidden" type="button" data-i18n="btn_browse">Browse…</button>
+              <button id="btn-step1-next" class="btn-wipe btn-wipe-red" type="button">
+                <span class="btn-label">
+                  <span data-i18n="btn_continue">Continue</span>
+                  <span class="arrow-nudge" aria-hidden="true">→</span>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div id="probe-status-box" class="probe-status-box hidden" role="status" aria-live="polite">
+            <span class="dot dot-red probe-pulse-dot" aria-hidden="true"></span>
+            <span id="probe-status-text"></span>
+          </div>
+          <div class="hero-meta-strip">
+            <span id="cache-stats-text" class="meta-subtle"></span>
+            <span id="last-run-text" class="meta-subtle"></span>
+          </div>
+        </div>
+
+        <div id="step1-subgalleries-panel" class="subgalleries-panel hidden">
+          <div class="subgalleries-head">
+            <div>
+              <span class="kicker kicker-light" data-i18n="subgalleries_kicker">Sub-galleries detected</span>
+              <h3 class="serif-title serif-light" data-i18n="subgalleries_title">Choose albums to scan</h3>
+              <p class="dark-muted" data-i18n="subgalleries_desc">Multiple sub-categories were found on this gallery. All are selected by default.</p>
+            </div>
+            <div class="subgalleries-quick-actions">
+              <button id="btn-step1-subgalleries-all" class="btn-ghost-light" type="button" data-i18n="btn_select_all">Select all</button>
+              <button id="btn-step1-subgalleries-none" class="btn-ghost-light" type="button" data-i18n="btn_deselect_all">Deselect all</button>
+            </div>
+          </div>
+          <div id="step1-subgalleries-list" class="subgalleries-list"></div>
+          <div class="subgalleries-foot">
+            <button id="btn-step1-subgalleries-confirm" class="btn-wipe btn-wipe-red" type="button">
+              <span class="btn-label">
+                <span data-i18n="btn_subgalleries_confirm">Confirm selection &amp; continue</span>
+                <span class="arrow-nudge" aria-hidden="true">→</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         STEP 2: PEOPLE & REFERENCES (WARM PAPER CREAM #FDFFEE)
+         ============================================================ -->
+    <section class="wizard-step step-theme-paper" data-step="2" id="step-2">
+      <div class="container step-container">
+        <div class="section-header">
+          <div>
+            <span class="kicker kicker-dark" data-i18n="eyebrow_people">Step 02 · People &amp; References</span>
+            <h2 class="section-h2 section-h2-navy" data-i18n="people_h2">Who are we looking for?</h2>
+            <p class="section-lead" id="people-section-desc"></p>
+          </div>
+          <div class="section-header-actions">
+            <button id="btn-select-all-people" class="btn-outline-navy" type="button" data-i18n="btn_select_all">Select all</button>
+            <button id="btn-deselect-all-people" class="btn-outline-navy" type="button" data-i18n="btn_deselect_all">Deselect all</button>
+          </div>
+        </div>
+
+        <!-- Add Person Composer -->
+        <div class="composer-card">
+          <div class="composer-head">
+            <h3 class="serif-title" data-i18n="add_person_title">Add a person</h3>
+            <p class="body-muted" data-i18n="add_person_desc">People are saved across projects. A single reference photo is enough, though we recommend at least 3 to 5 photos — adding even more will greatly improve the model's accuracy.</p>
+          </div>
+          <div class="composer-row">
+            <div class="field composer-drop-col">
+              <label for="new-person-files" data-i18n="label_person_files">Reference photos (local only)</label>
+              <label class="dropzone-editorial" id="new-person-dropzone" for="new-person-files">
+                <input id="new-person-files" type="file" accept=".jpg,.jpeg,.png,.webp" multiple hidden />
+                <span class="dropzone-icon" aria-hidden="true">↑</span>
+                <span class="dropzone-copy">
+                  <strong id="new-person-files-label" data-i18n="dropzone_idle">Drop photos here or click to browse</strong>
+                  <span class="dropzone-sub" data-i18n="dropzone_hint">Drag &amp; drop one or more JPG, PNG or WEBP files</span>
+                </span>
+              </label>
+            </div>
+            <div class="composer-params-col">
+              <div class="field">
+                <span class="label-light-sm" data-i18n="label_entity_kind">Profile type</span>
+                <div class="kind-segmented" id="new-person-kind-group" role="radiogroup">
+                  <span class="kind-slider" id="kind-slider" aria-hidden="true"></span>
+                  <button type="button" class="kind-btn active" data-kind="person" data-i18n="kind_human">Human</button>
+                  <button type="button" class="kind-btn" data-kind="pet" data-i18n="kind_pet">Animal (Dog, Cat, Rabbit…)</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="new-person-name" data-i18n="label_person_name">Name (creates a folder with this name)</label>
+                <input id="new-person-name" type="text" class="input-light" data-i18n-placeholder="ph_person_name" placeholder="e.g. Alex, Sam, Camille…" />
+              </div>
+              <div id="new-pet-options" class="pet-options-box hidden">
+                <p class="pet-compat-note" data-i18n="pet_compat_note">Works best for telling individual dogs and cats apart (even within the same breed). For other animals (rabbits, horses…), detection works reliably, but the AI is less accurate at separating two near-identical individuals of the same species.</p>
+                <div class="field">
+                  <div class="owners-head-row">
+                    <span class="label-light-sm" data-i18n="label_pet_owners">Linked owner(s) (optional — boosts accuracy)</span>
+                    <button id="btn-owners-select-all" type="button" class="owner-chip owner-chip-all" data-i18n="btn_owners_everyone">Everyone</button>
+                  </div>
+                  <div id="new-pet-owners-list" class="owners-chip-list"></div>
+                </div>
+                <label class="toggle-row-light" for="new-pet-collar-cue">
+                  <input id="new-pet-collar-cue" type="checkbox" checked />
+                  <span data-i18n="toggle_collar_cue">Use collar / harness color cue when uncertain</span>
+                </label>
+              </div>
+              <div class="field composer-submit">
+                <button id="btn-create-person" class="btn-wipe btn-wipe-red-on-light" type="button">
+                  <span class="btn-label">
+                    <span data-i18n="btn_add">Add</span>
+                    <span class="arrow-nudge" aria-hidden="true">→</span>
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="people-grid" class="people-grid"></div>
+        <div id="people-empty" class="empty-editorial hidden">
+          <p class="serif-title" data-i18n="people_empty_title">No people saved yet</p>
+          <p class="body-muted" data-i18n="people_empty_desc">Add yourself (or your friends) above. 1 reference photo is enough, though at least 3 to 5 varied photos are recommended for best accuracy.</p>
+        </div>
+
+        <div class="wizard-footer-bar wizard-footer-light">
+          <button type="button" class="btn-outline-navy" data-goto-step="1">
+            ← <span data-i18n="btn_back">Back</span>
+          </button>
+          <div class="wizard-footer-right">
+            <button id="btn-step2-next" type="button" class="btn-wipe btn-wipe-red-on-light">
+              <span class="btn-label">
+                <span data-i18n="btn_continue_settings">Continue to Settings</span>
+                <span class="arrow-nudge" aria-hidden="true">→</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         STEP 3: EVENT SETTINGS (MIDNIGHT NAVY #031B36 + FILM GRAIN)
+         ============================================================ -->
+    <section class="wizard-step step-theme-navy" data-step="3" id="step-3">
+      <div class="ambient-cloud ambient-cloud-tl" aria-hidden="true"></div>
+      <div class="ambient-cloud ambient-cloud-br" aria-hidden="true"></div>
+      <div class="container step-container">
+        <div class="section-header">
+          <div>
+            <span class="kicker kicker-light" data-i18n="eyebrow_settings">Step 03 · Configuration</span>
+            <h2 class="section-h2 section-h2-red" data-i18n="settings_h2">Event parameters.</h2>
+          </div>
+          <div class="section-header-actions">
+            <button id="btn-delete-event" class="btn-danger-light" type="button" data-i18n="btn_delete">Delete</button>
+            <span id="save-indicator" class="meta-subtle"></span>
+            <button id="btn-save-event" class="btn-outline-light" type="button" data-i18n="btn_save_event">Save event</button>
+          </div>
+        </div>
+
+        <!-- Ruled Row 1: Name & Output -->
+        <div class="ruled-row">
+          <div class="ruled-left">
+            <span class="kicker kicker-light">03.1</span>
+            <h3 class="serif-title serif-light" data-i18n="source_card_title">Event &amp; Output</h3>
+            <p class="dark-muted" data-i18n="source_card_desc">Set the event name and where sorted high-res folders should be exported.</p>
+          </div>
+          <div class="ruled-right">
+            <div class="field">
+              <label for="ev-name" class="label-light" data-i18n="label_event_name">Event name</label>
+              <input id="ev-name" type="text" class="input-dark" data-i18n-placeholder="ph_event_name" placeholder="e.g. Summer Party, Paul &amp; Marie's Wedding" />
+              <span class="hint-dark" data-i18n="hint_event_name">Used as the subfolder name inside your output directory.</span>
+            </div>
+
+            <div class="field" id="source-url-field">
+              <label for="ev-source-url" class="label-light" data-i18n="label_source_url">Photo gallery URL</label>
+              <input id="ev-source-url" type="url" class="input-dark" placeholder="https://..." />
+            </div>
+
+            <div class="field hidden" id="quality-select-field">
+              <label for="ev-quality" class="label-light" data-i18n="label_photo_quality">Photo quality</label>
+              <select id="ev-quality" class="input-dark"></select>
+              <span class="hint-dark" data-i18n="hint_photo_quality">Multiple resolutions were detected on this gallery. Highest quality is selected by default.</span>
+            </div>
+
+            <div class="field" id="access-code-field">
+              <label for="ev-access-code" class="label-light" data-i18n="label_access_code">Gallery access code / password</label>
+              <input id="ev-access-code" type="text" class="input-dark" data-i18n-placeholder="ph_access_code" placeholder="Optional access code or password" />
+            </div>
+
+            <div id="step3-probe-warning" class="probe-warning-banner hidden" role="status"></div>
+
+            <div class="field hidden" id="step3-subgalleries-field">
+              <div class="subgalleries-field-top">
+                <label class="label-light" data-i18n="label_subgalleries">Detected sub-galleries / albums</label>
+                <div class="subgalleries-quick-actions">
+                  <button id="btn-step3-subgalleries-all" class="btn-ghost-light" type="button" data-i18n="btn_select_all">Select all</button>
+                  <button id="btn-step3-subgalleries-none" class="btn-ghost-light" type="button" data-i18n="btn_deselect_all">Deselect all</button>
+                </div>
+              </div>
+              <div id="step3-subgalleries-list" class="subgalleries-list is-compact"></div>
+              <span class="hint-dark" data-i18n="hint_subgalleries_settings">Only checked albums will be scanned when you start the search.</span>
+            </div>
+
+            <div class="field hidden" id="source-folder-field">
+              <label for="ev-source-folder" class="label-light" data-i18n="label_source_folder">Source folder path</label>
+              <div class="input-row">
+                <input id="ev-source-folder" type="text" class="input-dark" placeholder="/path/to/photos" />
+                <button id="btn-pick-source-folder" class="btn-outline-light" type="button" data-i18n="btn_pick_folder">Choose folder…</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="ev-output-dir" class="label-light" data-i18n="label_output_dir">Output folder (outside code directory)</label>
+              <div class="input-row">
+                <input id="ev-output-dir" type="text" class="input-dark" placeholder="~/Downloads/Focal" />
+                <button id="btn-pick-output" class="btn-outline-light" type="button" data-i18n="btn_pick_folder">Choose folder…</button>
+              </div>
+              <div class="tree-preview-dark">
+                <span class="kicker kicker-light" data-i18n="eyebrow_tree">Generated folder tree</span>
+                <pre id="output-tree-preview"></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Ruled Row 2: GPS Location -->
+        <div class="ruled-row">
+          <div class="ruled-left">
+            <span class="kicker kicker-light">03.2</span>
+            <h3 class="serif-title serif-light" data-i18n="gps_card_title">GPS Location (EXIF)</h3>
+            <p class="dark-muted" data-i18n="gps_card_desc">Injected losslessly only when a photo does not already have GPS coordinates.</p>
+          </div>
+          <div class="ruled-right">
+            <label class="toggle-row-dark" for="ev-gps-toggle">
+              <input id="ev-gps-toggle" type="checkbox" checked />
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span class="toggle-text">
+                <strong data-i18n="toggle_gps_title">Add GPS location when missing</strong>
+                <span class="hint-dark" data-i18n="toggle_gps_desc">Photos that already have GPS coordinates keep their original location.</span>
+              </span>
+            </label>
+
+            <div id="gps-fields-wrap">
+              <div class="field">
+                <label for="ev-gps-mode" class="label-light" data-i18n="label_gps_mode">GPS strategy</label>
+                <select id="ev-gps-mode" class="input-dark">
+                  <option value="hybrid" data-i18n="gps_mode_hybrid">Hybrid — Keep existing photo GPS, add event GPS if missing (recommended)</option>
+                  <option value="overwrite" data-i18n="gps_mode_overwrite">Always apply event GPS to all exported photos</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="geo-search-input" class="label-light" data-i18n="label_geo_search">Search a place</label>
+                <div class="input-row">
+                  <input id="geo-search-input" type="text" class="input-dark" data-i18n-placeholder="ph_geo_search" placeholder="e.g. Eiffel Tower, Paris" />
+                  <button id="btn-geo-search" class="btn-outline-light" type="button" data-i18n="btn_search">Search</button>
+                </div>
+                <div id="geo-results" class="geo-results hidden"></div>
+              </div>
+
+              <div class="field">
+                <label for="ev-loc-label" class="label-light" data-i18n="label_loc_name">Selected place</label>
+                <input id="ev-loc-label" type="text" class="input-dark" data-i18n-placeholder="ph_loc_name" placeholder="Place name" />
+              </div>
+
+              <div class="grid-coords">
+                <div class="field">
+                  <label for="ev-loc-lat" class="label-light" data-i18n="label_lat">Latitude</label>
+                  <input id="ev-loc-lat" type="number" step="0.00001" class="input-dark" placeholder="48.85837" />
+                </div>
+                <div class="field">
+                  <label for="ev-loc-lon" class="label-light" data-i18n="label_lon">Longitude</label>
+                  <input id="ev-loc-lon" type="number" step="0.00001" class="input-dark" placeholder="2.29448" />
+                </div>
+              </div>
+
+              <div id="gps-summary" class="info-strip-dark hidden"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Ruled Row 3: Date & Time EXIF -->
+        <div class="ruled-row">
+          <div class="ruled-left">
+            <span class="kicker kicker-light">03.3</span>
+            <h3 class="serif-title serif-light" data-i18n="date_card_title">Date &amp; Time (EXIF)</h3>
+            <p class="dark-muted" data-i18n="date_card_desc">Fixes missing or suspect ('today') dates while keeping the real EXIF clock time when available.</p>
+          </div>
+          <div class="ruled-right">
+            <label class="toggle-row-dark" for="ev-date-toggle">
+              <input id="ev-date-toggle" type="checkbox" />
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span class="toggle-text">
+                <strong data-i18n="toggle_date_title">Fix date on exported photos</strong>
+                <span class="hint-dark" data-i18n="toggle_date_desc">Supports overnight parties (e.g. 20:00 → 05:00) and multi-day events.</span>
+              </span>
+            </label>
+
+            <div id="date-fields-wrap">
+              <div class="grid-coords">
+                <div class="field">
+                  <label for="ev-start-date" class="label-light" data-i18n="label_start_date">Start date</label>
+                  <input id="ev-start-date" type="date" class="input-dark" />
+                </div>
+                <div class="field">
+                  <label for="ev-start-time" class="label-light" data-i18n="label_start_time">Start time</label>
+                  <input id="ev-start-time" type="time" class="input-dark" value="20:00" />
+                </div>
+              </div>
+
+              <div class="grid-coords">
+                <div class="field">
+                  <label for="ev-end-date" class="label-light" data-i18n="label_end_date">End date</label>
+                  <input id="ev-end-date" type="date" class="input-dark" />
+                </div>
+                <div class="field">
+                  <label for="ev-end-time" class="label-light" data-i18n="label_end_time">End time</label>
+                  <input id="ev-end-time" type="time" class="input-dark" value="05:00" />
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="ev-date-mode" class="label-light" data-i18n="label_date_mode">Dating strategy</label>
+                <select id="ev-date-mode" class="input-dark">
+                  <option value="fix_missing_or_suspect" data-i18n="date_mode_suspect">Fix when missing or suspect (e.g. dated today)</option>
+                  <option value="replace_date_keep_time" data-i18n="date_mode_force">Always apply event day (preserving original EXIF time)</option>
+                </select>
+              </div>
+
+              <div id="date-summary" class="info-strip-dark hidden"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Ruled Row 4: Sensitivity & Cache -->
+        <div class="ruled-row ruled-row-last">
+          <div class="ruled-left">
+            <span class="kicker kicker-light">03.4</span>
+            <h3 class="serif-title serif-light" data-i18n="eyebrow_sensitivity">Recognition sensitivity</h3>
+            <p class="dark-muted" data-i18n="sensitivity_desc">Tune the threshold and click "Recalculate (cache)" to refilter instantly without re-downloading.</p>
+          </div>
+          <div class="ruled-right">
+            <div class="sensitivity-group">
+              <label class="label-light" for="ev-threshold" data-i18n="label_human_sensitivity">Human faces</label>
+              <div class="threshold-row">
+                <input id="ev-threshold" type="range" min="0.25" max="0.65" step="0.01" value="0.42" />
+                <span id="threshold-value" class="score-readout-dark">0.42</span>
+              </div>
+              <div class="preset-pills">
+                <button type="button" class="pill-btn-dark" data-threshold="0.35" data-i18n="preset_broad">Broad (0.35)</button>
+                <button type="button" class="pill-btn-dark" data-threshold="0.42" data-i18n="preset_balanced">Balanced (0.42)</button>
+                <button type="button" class="pill-btn-dark" data-threshold="0.52" data-i18n="preset_strict">Strict (0.52)</button>
+              </div>
+            </div>
+
+            <div class="sensitivity-group sensitivity-group-pet">
+              <label class="label-light" for="ev-pet-threshold" data-i18n="label_pet_sensitivity">Animals (Re-ID)</label>
+              <div class="threshold-row">
+                <input id="ev-pet-threshold" type="range" min="0.25" max="0.70" step="0.01" value="0.45" />
+                <span id="pet-threshold-value" class="score-readout-dark">0.45</span>
+              </div>
+              <div class="preset-pills">
+                <button type="button" class="pill-btn-dark" data-pet-threshold="0.38" data-i18n="preset_pet_broad">Broad (0.38)</button>
+                <button type="button" class="pill-btn-dark" data-pet-threshold="0.45" data-i18n="preset_pet_balanced">Balanced (0.45)</button>
+                <button type="button" class="pill-btn-dark" data-pet-threshold="0.55" data-i18n="preset_pet_strict">Strict (0.55)</button>
+              </div>
+            </div>
+            <label class="toggle-row-dark cache-auto-clear-toggle" for="ev-filter-blurry">
+              <input id="ev-filter-blurry" type="checkbox" />
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span class="toggle-text">
+                <strong data-i18n="toggle_filter_blurry_title">Skip blurry shots on export</strong>
+                <span class="hint-dark" data-i18n="toggle_filter_blurry_desc">Automatically excludes severely out-of-focus photos when saving folders.</span>
+              </span>
+            </label>
+            <label class="toggle-row-dark cache-auto-clear-toggle" for="ev-filter-duplicates">
+              <input id="ev-filter-duplicates" type="checkbox" />
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span class="toggle-text">
+                <strong data-i18n="toggle_filter_duplicates_title">Skip burst duplicates on export</strong>
+                <span class="hint-dark" data-i18n="toggle_filter_duplicates_desc">Keeps only the sharpest shot when multiple near-identical burst photos match.</span>
+              </span>
+            </label>
+            <label class="toggle-row-dark cache-auto-clear-toggle" for="setting-auto-clear-cache">
+              <input id="setting-auto-clear-cache" type="checkbox" checked />
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span class="toggle-text">
+                <strong data-i18n="toggle_auto_clear_cache_title">Automatically clear cache when server stops</strong>
+                <span class="hint-dark" data-i18n="toggle_auto_clear_cache_desc">Deletes temporary cache files on exit. Exported folders and reference photos are never touched.</span>
+              </span>
+            </label>
+            <div class="cache-actions-row">
+              <button id="btn-force-reindex" class="btn-outline-light hidden" type="button" data-i18n="btn_force_reindex">Re-analyze cached photos</button>
+              <button id="btn-clear-cache" class="btn-danger-light" type="button" data-i18n="btn_clear_cache">Clear cache</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="wizard-footer-bar wizard-footer-dark">
+          <button type="button" class="btn-outline-light" data-goto-step="2">
+            ← <span data-i18n="btn_back">Back</span>
+          </button>
+          <div class="wizard-footer-right">
+            <button id="btn-run-rematch" class="btn-ghost-light" type="button" disabled data-i18n="btn_run_rematch" data-i18n-title="title_rematch">
+              Recalculate (cache)
+            </button>
+            <button id="btn-run-full" class="btn-wipe btn-wipe-red" type="button">
+              <span class="btn-label">
+                <span data-i18n="btn_run_full">Start search</span>
+                <span class="arrow-nudge" aria-hidden="true">→</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         STEP 4: PROGRESS & MIXTAPE RESULTS (#FFFFFF)
+         ============================================================ -->
+    <section class="wizard-step step-theme-white" data-step="4" id="step-4">
+      <div class="container step-container">
+        <!-- Live Progress Card (shown when job active) -->
+        <div id="progress-box" class="progress-stage hidden">
+          <span class="kicker kicker-light" data-i18n="progress_kicker">Local AI Analysis</span>
+          <h2 class="section-h2 section-h2-paper" data-i18n="progress_heading">Scanning gallery…</h2>
+          <div class="progress-phases">
+            <span class="phase-chip" data-phase="scrape" data-i18n="phase_scrape">1. Extract</span>
+            <span class="phase-chip" data-phase="download" data-i18n="phase_download">2. HD Download</span>
+            <span class="phase-chip" data-phase="index" data-i18n="phase_index">3. Face Analysis</span>
+            <span class="phase-chip" data-phase="match" data-i18n="phase_match">4. Matching</span>
+            <span class="phase-chip" data-phase="export" data-i18n="phase_export">5. Export &amp; EXIF</span>
+          </div>
+          <div class="progress-bar-track">
+            <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%"></div>
+          </div>
+          <div class="progress-foot">
+            <span id="progress-message" class="meta-subtle" data-i18n="progress_init">Preparing…</span>
+            <button id="btn-cancel-job" class="btn-danger-light" type="button" data-i18n="btn_cancel">Cancel</button>
+          </div>
+        </div>
+
+        <!-- Results Header -->
+        <div class="results-band-header">
+          <span class="kicker kicker-dark" data-i18n="eyebrow_results">Step 04 · Results</span>
+          <h2 class="section-h2 section-h2-navy" data-i18n="results_h2">Matched photos.</h2>
+          <div id="results-cta-wrap" class="results-cta-wrap hidden">
+            <button id="btn-open-results-folder" class="btn-wipe btn-wipe-red-on-light" type="button">
+              <span class="btn-label">
+                <span data-i18n="btn_open_folder">Open output folder</span>
+                <span class="arrow-nudge" aria-hidden="true">→</span>
+              </span>
+            </button>
+            <button id="btn-download-results-zip" class="btn-outline-navy" type="button" data-i18n="btn_download_zip">Download ZIP</button>
+            <button id="btn-results-rematch" class="btn-outline-navy" type="button" data-i18n="btn_run_rematch">Recalculate (cache)</button>
+          </div>
+        </div>
+
+        <div id="results-section" class="hidden">
+          <div id="results-recap" class="recap-panel"></div>
+          <div id="results-recap-actions" class="results-recap-actions">
+            <div class="action-with-tip">
+              <button id="btn-add-results-to-db" class="btn-outline-navy" type="button" data-i18n="btn_add_results_to_db">Add to references</button>
+              <div class="info-tip-wrap">
+                <button type="button" class="info-tip-btn" aria-label="Info" aria-describedby="tip-add-db">i</button>
+                <div id="tip-add-db" class="info-tip-popover" role="tooltip" data-i18n="tip_add_results_to_db">Adds these retained photos to your People / Pets reference library so future searches recognize them even more accurately.</div>
+              </div>
+            </div>
+            <div class="action-with-tip">
+              <div class="tags-dropdown-wrap" id="results-tags-wrap">
+                <button id="btn-results-tags-menu" class="btn-outline-navy btn-tags-trigger" type="button" aria-haspopup="true" aria-expanded="false">
+                  <span data-i18n="btn_tags_menu">Tags</span>
+                  <svg class="tags-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                    <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+                <div id="results-tags-menu" class="tags-dropdown-menu hidden" role="dialog">
+                  <p class="tags-menu-title" data-i18n="tags_menu_title">Embed EXIF tags in exported photos</p>
+                  <div class="tags-menu-list">
+                    <label class="tags-check-row" for="tag-opt-person">
+                      <input id="tag-opt-person" type="checkbox" checked />
+                      <span data-i18n="tag_opt_person">Person / Pet name</span>
+                    </label>
+                    <label class="tags-check-row" for="tag-opt-event">
+                      <input id="tag-opt-event" type="checkbox" checked />
+                      <span data-i18n="tag_opt_event">Event name</span>
+                    </label>
+                    <label class="tags-check-row" for="tag-opt-location">
+                      <input id="tag-opt-location" type="checkbox" checked />
+                      <span data-i18n="tag_opt_location">Location name</span>
+                    </label>
+                    <label class="tags-check-row" for="tag-opt-date">
+                      <input id="tag-opt-date" type="checkbox" />
+                      <span data-i18n="tag_opt_date">Photo / Event date</span>
+                    </label>
+                    <label class="tags-check-row" for="tag-opt-category">
+                      <input id="tag-opt-category" type="checkbox" />
+                      <span data-i18n="tag_opt_category">Category (Group / Animal)</span>
+                    </label>
+                  </div>
+                  <div class="tags-custom-field">
+                    <label for="results-custom-tag-input" class="results-control-label" data-i18n="label_custom_tags">Custom tags (optional)</label>
+                    <input id="results-custom-tag-input" type="text" class="input-light tags-custom-input" data-i18n-placeholder="ph_custom_tags" placeholder="e.g. Promo 2026, Highlights" />
+                  </div>
+                  <div class="tags-menu-actions">
+                    <button id="btn-apply-results-tags" class="btn-wipe btn-wipe-red-on-light btn-sm" type="button">
+                      <span class="btn-label" data-i18n="btn_apply_tags">Apply EXIF tags</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="info-tip-wrap">
+                <button type="button" class="info-tip-btn" aria-label="Info" aria-describedby="tip-exif-tags">i</button>
+                <div id="tip-exif-tags" class="info-tip-popover" role="tooltip" data-i18n="tip_exif_tags">Writes EXIF/IPTC keywords (names, event, place, date) inside exported photos so you can search them in Finder, Apple Photos or Windows.</div>
+              </div>
+            </div>
+          </div>
+          <div class="results-toolbar">
+            <div id="results-person-tabs" class="person-filter-tabs"></div>
+            <div id="results-controls" class="results-controls">
+              <div class="results-sort-wrap">
+                <label for="results-sort" class="results-control-label" data-i18n="label_results_sort">Sort</label>
+                <select id="results-sort" class="input-light results-select">
+                  <option value="score_desc" data-i18n="sort_score_desc">Best confidence</option>
+                  <option value="date_asc" data-i18n="sort_date_asc">Time (oldest first)</option>
+                  <option value="date_desc" data-i18n="sort_date_desc">Time (newest first)</option>
+                  <option value="people_desc" data-i18n="sort_people_desc">Most people in photo</option>
+                </select>
+              </div>
+              <div id="results-cooccur-wrap" class="results-cooccur-wrap hidden"></div>
+            </div>
+          </div>
+          <div id="results-meta" class="results-meta"></div>
+          <div id="results-grid" class="mixtape-grid"></div>
+          <div id="results-empty" class="empty-editorial hidden">
+            <p class="serif-title" data-i18n="results_empty_title">No matches for this filter</p>
+            <p class="body-muted" data-i18n="results_empty_desc">Try lowering the threshold in Step 03 and click "Recalculate (cache)".</p>
+          </div>
+        </div>
+
+        <div id="results-not-run" class="empty-editorial">
+          <p class="serif-title" data-i18n="results_not_run_title">Ready to explore the gallery</p>
+          <p class="body-muted" data-i18n="results_not_run_desc">Complete Steps 01–03 and start the search to see matched photos here.</p>
+          <div style="margin-top: 1.25rem;">
+            <button type="button" class="btn-wipe btn-wipe-red-on-light" data-goto-step="1">
+              <span class="btn-label">
+                <span data-i18n="btn_go_step1">Go to Step 01</span>
+                <span class="arrow-nudge" aria-hidden="true">→</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="wizard-footer-bar wizard-footer-light">
+          <button type="button" class="btn-outline-navy" data-goto-step="3">
+            ← <span data-i18n="btn_edit_settings">Edit Settings</span>
+          </button>
+          <button type="button" class="btn-outline-navy" data-goto-step="1" data-i18n="btn_new_search">
+            New / Switch Source
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Unified Full-Screen Cinema Lightbox (Results + Person Face Picker) -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+    <div class="lightbox-backdrop"></div>
+    <div class="lightbox-content">
+      <div class="lightbox-bar">
+        <div class="lightbox-title-wrap">
+          <span class="kicker kicker-light hidden" id="lightbox-kicker"></span>
+          <span id="lightbox-caption"></span>
+          <p class="dark-muted lightbox-hint hidden" id="lightbox-hint"></p>
+        </div>
+        <div class="lightbox-bar-right">
+          <span id="lightbox-counter" class="lightbox-counter"></span>
+          <button id="lightbox-zoom-face" class="btn-outline-light lightbox-action-btn" type="button" data-i18n="btn_zoom_face" data-i18n-title="title_shortcut_zoom">Zoom face</button>
+          <button id="lightbox-toggle-box" class="btn-outline-light lightbox-action-btn" type="button" data-i18n="btn_hide_face_box" data-i18n-title="title_shortcut_box">Hide face</button>
+          <button id="lightbox-add-db" class="btn-outline-light lightbox-action-btn hidden" type="button" data-i18n="btn_lightbox_add_db">Add to references</button>
+          <button id="lightbox-remove" class="btn-danger-light lightbox-action-btn" type="button" data-i18n="btn_remove_match" data-i18n-title="title_shortcut_delete">Remove from folder</button>
+          <button id="lightbox-close" class="btn-outline-light" type="button" data-i18n="btn_close_lightbox">Close (Esc)</button>
+        </div>
+      </div>
+      <div id="lightbox-stage" class="lightbox-stage">
+        <button id="lightbox-prev" class="lightbox-nav lightbox-prev" type="button" aria-label="Previous">←</button>
+        <div id="lightbox-media-frame" class="lightbox-media-frame">
+          <img id="lightbox-img" alt="Preview" />
+          <div id="lightbox-face-overlay" class="lightbox-face-overlay hidden">
+            <div id="lightbox-face-box" class="lightbox-face-box">
+              <span id="lightbox-face-label" class="face-box-label"></span>
+            </div>
+          </div>
+          <div id="lightbox-face-boxes" class="face-picker-boxes hidden"></div>
+        </div>
+        <button id="lightbox-next" class="lightbox-nav lightbox-next" type="button" aria-label="Next">→</button>
+      </div>
+      <div id="lightbox-person-footer" class="face-picker-footer hidden">
+        <div class="face-picker-strip" id="face-picker-strip"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Gallery Access Code / Password Modal -->
+  <div id="access-code-modal" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="access-modal-title">
+    <div class="lightbox-backdrop" id="access-modal-backdrop"></div>
+    <div class="access-modal-content">
+      <div class="lightbox-bar">
+        <div>
+          <span class="kicker kicker-light" data-i18n="access_modal_kicker">Protected Gallery Check</span>
+          <h3 class="face-picker-title" id="access-modal-title" data-i18n="access_modal_title">Access code required?</h3>
+        </div>
+        <button id="access-modal-close" class="btn-outline-light" type="button" data-i18n="btn_close_lightbox">Close (Esc)</button>
+      </div>
+      <p class="dark-muted" id="access-modal-desc" data-i18n="access_modal_desc_locked"></p>
+      <div class="field">
+        <label for="access-code-input" class="label-light" data-i18n="label_access_code">Gallery access code / password</label>
+        <input id="access-code-input" type="text" class="input-dark" data-i18n-placeholder="ph_access_code" placeholder="Enter code or password…" />
+      </div>
+      <p id="access-modal-error" class="access-modal-error hidden"></p>
+      <div class="access-modal-actions">
+        <button id="btn-access-skip" class="btn-ghost-light" type="button" data-i18n="btn_access_skip">Continue anyway</button>
+        <button id="btn-access-verify" class="btn-wipe btn-wipe-red" type="button">
+          <span class="btn-label" data-i18n="btn_access_verify">Unlock &amp; Verify</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings & AI Model Manager Modal -->
+  <div id="settings-modal" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="lightbox-backdrop" id="settings-modal-backdrop"></div>
+    <div class="settings-modal-content">
+      <div class="lightbox-bar settings-modal-header">
+        <div>
+          <span class="kicker kicker-light" data-i18n="settings_modal_kicker">Preferences &amp; Storage</span>
+          <h3 class="face-picker-title" id="settings-modal-title" data-i18n="settings_modal_title">Settings &amp; Local AI Models</h3>
+        </div>
+        <div class="lightbox-bar-right">
+          <span id="settings-models-total" class="settings-total-pill"></span>
+          <button id="settings-modal-close" class="btn-outline-light" type="button" data-i18n="btn_close_lightbox">Close (Esc)</button>
+        </div>
+      </div>
+
+      <div class="settings-modal-body">
+        <div class="settings-section">
+          <div class="settings-section-head">
+            <h4 class="settings-section-title" data-i18n="settings_section_storage">Temporary cache</h4>
+            <div class="settings-cache-head-actions">
+              <span id="settings-cache-total" class="settings-total-pill"></span>
+              <button id="btn-clear-all-caches" class="btn-danger-light settings-action-btn" type="button" data-i18n="btn_clear_all_caches">Clear all</button>
+            </div>
+          </div>
+          <label class="toggle-row-dark cache-auto-clear-toggle" for="modal-auto-clear-cache">
+            <input id="modal-auto-clear-cache" type="checkbox" checked />
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span class="toggle-text">
+              <strong data-i18n="toggle_auto_clear_cache_title">Automatically clear temporary cache when closing</strong>
+              <span class="hint-dark" data-i18n="toggle_auto_clear_cache_desc">Deletes cached gallery photos &amp; embeddings on exit without touching reference photos or exported folders.</span>
+            </span>
+          </label>
+          <div id="settings-cached-events-list" class="settings-cached-events"></div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-head">
+            <div>
+              <h4 class="settings-section-title" data-i18n="settings_section_models">Local AI Models</h4>
+              <p class="dark-muted settings-lead" data-i18n="settings_models_desc">Download only the models you need or delete unused ones to free disk space. Selected profiles automatically download missing models in the background.</p>
+            </div>
+          </div>
+          <div id="settings-auto-bundle-note" class="settings-notice hidden"></div>
+          <div id="settings-models-list" class="settings-models-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Background Model Download Pop-Up -->
+  <div id="model-download-widget" class="model-dl-widget hidden" role="status" aria-live="polite">
+    <div class="model-dl-head">
+      <div>
+        <span class="kicker kicker-light" data-i18n="model_dl_kicker">AI Models</span>
+        <strong id="model-dl-title" class="model-dl-title"></strong>
+      </div>
+      <div class="model-dl-head-actions">
+        <span id="model-dl-overall-text" class="model-dl-pct"></span>
+        <button id="btn-cancel-model-dl" class="btn-ghost-light btn-xs" type="button" data-i18n="btn_cancel">Cancel</button>
+        <button id="btn-dismiss-model-dl" class="btn-ghost-light btn-xs hidden" type="button">×</button>
+      </div>
+    </div>
+    <div class="model-progress-track">
+      <div id="model-dl-overall-fill" class="model-progress-fill" style="width: 0%"></div>
+    </div>
+    <div id="model-dl-items" class="model-dl-items"></div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/js/i18n.js"></script>
+  <script src="/static/js/api.js"></script>
+  <script src="/static/js/components.js"></script>
+  <script src="/static/js/nebula.js"></script>
+  <script src="/static/js/app/state.js"></script>
+  <script src="/static/js/app/events_ui.js"></script>
+  <script src="/static/js/app/models_ui.js"></script>
+  <script src="/static/js/app/people_lightbox.js"></script>
+  <script src="/static/js/app/results_ui.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
