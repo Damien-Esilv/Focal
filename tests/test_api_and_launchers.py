@@ -492,7 +492,6 @@ def test_antibot_detection_and_add_results_to_db(tmp_path: Path, monkeypatch):
 
 def test_add_to_db_uses_cached_embeddings_without_inference(tmp_path: Path, monkeypatch):
     import core.storage as st
-    from core.face_engine import engine
 
     state_file = tmp_path / "state.json"
     people_dir = tmp_path / "people"
@@ -570,7 +569,6 @@ def test_add_to_db_uses_cached_embeddings_without_inference(tmp_path: Path, monk
 
 def test_add_to_db_adds_all_retained_matches_regardless_of_score(tmp_path: Path, monkeypatch):
     import core.storage as st
-    from core.face_engine import engine
 
     state_file = tmp_path / "state.json"
     people_dir = tmp_path / "people"
