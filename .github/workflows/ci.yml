@@ -12,7 +12,6 @@ jobs:
     env:
       FOCAL_NO_AUTO_SHUTDOWN: "1"
       FOCAL_OFFLINE_TESTS: "1"
-      FOCAL_DATA_DIR: ${{ runner.temp }}/focal-ci-data
 
     steps:
       - name: Check out repository
@@ -48,4 +47,6 @@ jobs:
           find static/js -name '*.js' -print0 | xargs -0 -n1 node --check
 
       - name: Run pytest suite (offline)
+        env:
+          FOCAL_DATA_DIR: ${{ runner.temp }}/focal-ci-data
         run: pytest -v
