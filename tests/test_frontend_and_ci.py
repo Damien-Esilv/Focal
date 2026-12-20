@@ -338,3 +338,32 @@ def test_privacy_guard_no_personal_data_or_tracked_data_files():
         assert not re.search(r"/Users/[A-Za-z0-9._-]+/", content), (
             f"Hardcoded macOS user path leaked in {f.relative_to(PROJECT_ROOT)}"
         )
+
+
+def test_tauri_custom_commands_allowed_in_acl_and_sidecar_stopped_before_install():
+    """Every #[tauri::command] must be declared in AppManifest and allowed in default capabilities."""
+    import json
+
+    lib_rs = (PROJECT_ROOT / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+    build_rs = (PROJECT_ROOT / "src-tauri" / "build.rs").read_text(encoding="utf-8")
+    cap_data = json.loads((PROJECT_ROOT / "src-tauri" / "capabilities" / "default.json").read_text(encoding="utf-8"))
+
+    commands = re.findall(r"#\[tauri::command\]\s*(?:pub\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)", lib_rs)
+    assert commands, "Expected at least one #[tauri::command] in src-tauri/src/lib.rs"
+
+    perms = set(cap_data.get("permissions", []))
+    remote_urls = set((cap_data.get("remote") or {}).get("urls", []))
+    assert "http://127.0.0.1:*/*" in remote_urls, "Loopback remote URL wildcard missing from Tauri capability"
+
+    for cmd in commands:
+        assert f'"{cmd}"' in build_rs, f"Command {cmd!r} missing from AppManifest in src-tauri/build.rs"
+        allow_perm = f"allow-{cmd.replace('_', '-')}"
+        assert allow_perm in perms, f"Permission {allow_perm!r} missing from src-tauri/capabilities/default.json"
+
+    # Sidecar must be terminated inside download_and_install's on_download_finish callback before installer runs
+    dl_match = re.search(r"download_and_install\((.*?)\.await", lib_rs, re.S)
+    assert dl_match is not None
+    assert "terminate_sidecar" in dl_match.group(1), (
+        "terminate_sidecar must run in on_download_finish before Windows installer overwrites focal-server.exe"
+    )
+

@@ -73,6 +73,7 @@ async fn install_app_update(app: tauri::AppHandle) -> Result<(), String> {
 
     let mut downloaded: usize = 0;
     let app_for_progress = app.clone();
+    let app_for_finish = app.clone();
     update
         .download_and_install(
             move |chunk_len, content_len| {
@@ -90,7 +91,9 @@ async fn install_app_update(app: tauri::AppHandle) -> Result<(), String> {
                     },
                 );
             },
-            || {},
+            move || {
+                terminate_sidecar(&app_for_finish);
+            },
         )
         .await
         .map_err(|e| e.to_string())?;
