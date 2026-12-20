@@ -292,6 +292,12 @@ async def api_upload_person_photos(
     if kind == "pet" and models_ready:
         pet_engine.set_variant(get_app_settings().get("pet_reid_variant", "base"))
 
+    existing_hashes = {
+        hashlib.sha1(p.read_bytes()).hexdigest()
+        for p in pdir.iterdir()
+        if p.is_file() and not p.name.startswith(".")
+    }
+
     for upload in files:
         orig_name = upload.filename or "ref.jpg"
         ext = Path(orig_name).suffix.lower()
@@ -303,6 +309,10 @@ async def api_upload_person_photos(
         content = await upload.read()
         if not content:
             continue
+        sha = hashlib.sha1(content).hexdigest()
+        if sha in existing_hashes:
+            continue
+        existing_hashes.add(sha)
         dest.write_bytes(content)
 
         if not models_ready:

@@ -28,6 +28,8 @@
     lightboxPersonName: "",
     showLightboxFaceBox: true,
     zoomLightboxFace: false,
+    lightboxPanX: 0,
+    lightboxPanY: 0,
     lightboxMode: "results",
     facePicker: null,
     serverOnline: true,

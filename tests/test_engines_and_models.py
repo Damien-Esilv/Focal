@@ -378,12 +378,12 @@ def test_face_engine_allowed_modules_fallback_and_batching(monkeypatch, tmp_path
     matched = match_people(loaded, {"prs_1": [extracted[0]["embedding"]]}, threshold=0.5)
     assert matched["prs_1"][0]["bbox_norm"] == [round(v, 4) for v in extracted[0]["bbox_norm"]]
 
-    # Reduced JPEG decode check on >=2400px image
+    # Full-resolution JPEG decode check on >=2400px image (no downscaling during face detection)
     big_jpg = tmp_path / "big.jpg"
     Image.new("RGB", (2600, 1800), (80, 110, 140)).save(big_jpg, format="JPEG", quality=80)
     decoded = FaceEngine.load_image_bgr(big_jpg)
     assert decoded is not None
-    assert decoded.shape == (900, 1300, 3)
+    assert decoded.shape == (1800, 2600, 3)
 
 
 def test_setup_runtime_zero_bloat_plans():

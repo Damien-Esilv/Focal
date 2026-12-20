@@ -332,13 +332,12 @@
     zoomBtn.classList.toggle("is-active", state.zoomLightboxFace);
 
     const boxBtn = $("lightbox-toggle-box");
-    if (state.lightboxMode === "results") {
-      boxBtn.classList.toggle("hidden", !hasBbox);
-      boxBtn.textContent = state.showLightboxFaceBox ? t("btn_hide_face_box") : t("btn_show_face_box");
-      boxBtn.classList.toggle("is-active", state.showLightboxFaceBox);
-    } else {
-      boxBtn.classList.add("hidden");
-    }
+    const hasBoxes = state.lightboxMode === "results"
+      ? hasBbox
+      : Boolean(state.facePicker && (state.facePicker.photo.faces || []).length > 0);
+    boxBtn.classList.toggle("hidden", !hasBoxes);
+    boxBtn.textContent = state.showLightboxFaceBox ? t("btn_hide_face_box") : t("btn_show_face_box");
+    boxBtn.classList.toggle("is-active", state.showLightboxFaceBox);
   }
 
   function positionLightboxMediaAndOverlay() {
@@ -374,13 +373,28 @@
       const cy = (y1 + y2) / 2;
       const boxSpan = Math.max(0.08, Math.max(x2 - x1, y2 - y1));
       const zoomScale = Math.min(4.2, Math.max(2.0, 0.36 / boxSpan));
-      const tx = (0.5 - cx) * rw * zoomScale;
-      const ty = (0.5 - cy) * rh * zoomScale;
+      const baseTx = (0.5 - cx) * rw * zoomScale;
+      const baseTy = (0.5 - cy) * rh * zoomScale;
+      const maxOffX = Math.max(0, (rw * zoomScale - rw * 0.2) / 2);
+      const maxOffY = Math.max(0, (rh * zoomScale - rh * 0.2) / 2);
+      const tx = Math.max(-maxOffX, Math.min(maxOffX, baseTx + (state.lightboxPanX || 0)));
+      const ty = Math.max(-maxOffY, Math.min(maxOffY, baseTy + (state.lightboxPanY || 0)));
+      state.lightboxPanX = tx - baseTx;
+      state.lightboxPanY = ty - baseTy;
       frame.style.transform = `translate(${tx.toFixed(1)}px, ${ty.toFixed(1)}px) scale(${zoomScale.toFixed(3)})`;
+      frame.style.setProperty("--lb-inv-scale", (1 / zoomScale).toFixed(3));
       frame.classList.add("is-zoomed");
     } else {
       frame.style.transform = "";
-      frame.classList.remove("is-zoomed");
+      frame.style.setProperty("--lb-inv-scale", "1");
+      frame.classList.remove("is-zoomed", "is-dragging");
+    }
+
+    if (state.lightboxMode === "person") {
+      const faces = (state.facePicker && state.facePicker.photo && state.facePicker.photo.faces) || [];
+      $("lightbox-face-boxes").classList.toggle("hidden", !faces.length || !state.showLightboxFaceBox);
+      overlay.classList.add("hidden");
+      return;
     }
 
     if (state.lightboxMode !== "results" || !bbox || !state.showLightboxFaceBox) {
@@ -442,6 +456,8 @@
 
       const faces = photo.faces || [];
       state.lightboxMode = "person";
+      state.lightboxPanX = 0;
+      state.lightboxPanY = 0;
       state.facePicker = { person: updatedPerson, photo, photos: updatedPerson.photos || [], filename };
 
       const fpPhotos = state.facePicker.photos;
@@ -463,7 +479,6 @@
 
       $("lightbox-prev").classList.toggle("hidden", fpPhotos.length <= 1);
       $("lightbox-next").classList.toggle("hidden", fpPhotos.length <= 1);
-      $("lightbox-toggle-box").classList.add("hidden");
       $("lightbox-add-db").classList.add("hidden");
       $("lightbox-face-overlay").classList.add("hidden");
 
@@ -477,7 +492,7 @@
       const stripEl = $("face-picker-strip");
       boxesEl.innerHTML = "";
       stripEl.innerHTML = "";
-      boxesEl.classList.toggle("hidden", !faces.length);
+      boxesEl.classList.toggle("hidden", !faces.length || !state.showLightboxFaceBox);
 
       faces.forEach((f) => {
         const [x1, y1, x2, y2] = f.bbox_norm;
@@ -587,6 +602,8 @@
   function renderLightboxFrame() {
     const matches = state.lightboxMatches;
     if (!matches.length || state.lightboxIndex < 0) return;
+    state.lightboxPanX = 0;
+    state.lightboxPanY = 0;
     const m = matches[state.lightboxIndex];
     const fullUrl = `/api/events/${state.lightboxEventId}/preview/${encodeURIComponent(m.filename)}?full=true`;
     const img = $("lightbox-img");
@@ -653,7 +670,10 @@
     $("lightbox-img").src = "";
     const frame = $("lightbox-media-frame");
     frame.style.transform = "";
-    frame.classList.remove("is-zoomed");
+    frame.style.removeProperty("--lb-inv-scale");
+    frame.classList.remove("is-zoomed", "is-dragging");
+    state.lightboxPanX = 0;
+    state.lightboxPanY = 0;
     $("lightbox-face-boxes").innerHTML = "";
     $("lightbox-face-boxes").classList.add("hidden");
     $("lightbox-person-footer").classList.add("hidden");
@@ -786,12 +806,50 @@
 
     $("lightbox-zoom-face").addEventListener("click", () => {
       state.zoomLightboxFace = !state.zoomLightboxFace;
+      state.lightboxPanX = 0;
+      state.lightboxPanY = 0;
       syncLightboxActionButtons();
       positionLightboxMediaAndOverlay();
     });
-    $("lightbox-media-frame").addEventListener("click", () => {
-      if (!state.zoomLightboxFace) return;
-      state.zoomLightboxFace = false;
+
+    const mediaFrame = $("lightbox-media-frame");
+    let panDrag = null;
+    mediaFrame.addEventListener("pointerdown", (e) => {
+      if (!state.zoomLightboxFace || e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest(".face-box")) return;
+      e.preventDefault();
+      panDrag = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        origPanX: state.lightboxPanX || 0,
+        origPanY: state.lightboxPanY || 0,
+      };
+      mediaFrame.classList.add("is-dragging");
+      if (mediaFrame.setPointerCapture) mediaFrame.setPointerCapture(e.pointerId);
+    });
+    mediaFrame.addEventListener("pointermove", (e) => {
+      if (!panDrag || e.pointerId !== panDrag.pointerId) return;
+      state.lightboxPanX = panDrag.origPanX + (e.clientX - panDrag.startX);
+      state.lightboxPanY = panDrag.origPanY + (e.clientY - panDrag.startY);
+      positionLightboxMediaAndOverlay();
+    });
+    const endPanDrag = (e) => {
+      if (!panDrag || e.pointerId !== panDrag.pointerId) return;
+      panDrag = null;
+      mediaFrame.classList.remove("is-dragging");
+      if (mediaFrame.releasePointerCapture && mediaFrame.hasPointerCapture && mediaFrame.hasPointerCapture(e.pointerId)) {
+        mediaFrame.releasePointerCapture(e.pointerId);
+      }
+    };
+    mediaFrame.addEventListener("pointerup", endPanDrag);
+    mediaFrame.addEventListener("pointercancel", endPanDrag);
+    mediaFrame.addEventListener("dblclick", (e) => {
+      if (e.target && e.target.closest && e.target.closest(".face-box")) return;
+      if (!getActiveLightboxBbox()) return;
+      state.zoomLightboxFace = !state.zoomLightboxFace;
+      state.lightboxPanX = 0;
+      state.lightboxPanY = 0;
       syncLightboxActionButtons();
       positionLightboxMediaAndOverlay();
     });

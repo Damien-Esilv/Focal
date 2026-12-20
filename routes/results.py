@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
+from PIL import Image, ImageOps
 
 from core.config import IMAGE_EXTS
 from core.face_engine import engine, load_person_ref_embeddings, save_person_ref_embeddings
@@ -274,6 +275,25 @@ def _extract_cached_ref_info(
     }
 
 
+_DB_REF_STEM_RE = re.compile(r"^db_(.+)_[0-9a-f]{8}$", re.I)
+
+
+def _image_pixel_fingerprint(raw_bytes: bytes) -> str | None:
+    """Compute a fast EXIF-independent dimension + 32x32 RGB fingerprint to detect duplicates across EXIF rewrites."""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            w, h = img.size
+            thumb = img.convert("RGB").resize((32, 32))
+            return f"{w}x{h}:{hashlib.sha1(thumb.tobytes()).hexdigest()}"
+    except Exception:
+        return None
+
+
+def _norm_ref_stem(filename: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", Path(filename).stem).strip("_")[:32].lower()
+
+
 @router.post("/api/events/{event_id}/results/add-to-db")
 def api_add_results_to_db(event_id: str, payload: AddToDbPayload) -> dict[str, Any]:
     ev = get_event(event_id)
@@ -311,11 +331,27 @@ def api_add_results_to_db(event_id: str, payload: AddToDbPayload) -> dict[str, A
         pdir = get_person_dir(pid)
         ref_cache = get_person_ref_cache_path(pid)
         emb_map = load_person_ref_embeddings(ref_cache)
-        existing_hashes = {
-            hashlib.sha1(p.read_bytes()).hexdigest()
-            for p in pdir.iterdir()
-            if p.is_file() and not p.name.startswith(".")
-        }
+        existing_hashes: set[str] = set()
+        existing_fingerprints: set[str] = set()
+        existing_source_stems: set[str] = set()
+        for ph in person_rec.get("photos") or []:
+            src_name = ph.get("source_filename")
+            if src_name:
+                existing_source_stems.add(_norm_ref_stem(str(src_name)))
+            ph_name = str(ph.get("filename") or "")
+            m_stem = _DB_REF_STEM_RE.match(Path(ph_name).stem)
+            if m_stem:
+                existing_source_stems.add(m_stem.group(1).lower())
+        for p in pdir.iterdir():
+            if p.is_file() and not p.name.startswith("."):
+                try:
+                    p_bytes = p.read_bytes()
+                    existing_hashes.add(hashlib.sha1(p_bytes).hexdigest())
+                    fp = _image_pixel_fingerprint(p_bytes)
+                    if fp:
+                        existing_fingerprints.add(fp)
+                except OSError:
+                    pass
 
         folder_str = entry.get("folder_path") or ""
         out_dir = Path(folder_str).expanduser() if folder_str else None
@@ -332,7 +368,13 @@ def api_add_results_to_db(event_id: str, payload: AddToDbPayload) -> dict[str, A
 
             raw_bytes = cand.read_bytes()
             sha = hashlib.sha1(raw_bytes).hexdigest()
-            if sha in existing_hashes:
+            fp = _image_pixel_fingerprint(raw_bytes)
+            norm_stem = _norm_ref_stem(fname)
+            if (
+                sha in existing_hashes
+                or (fp is not None and fp in existing_fingerprints)
+                or (norm_stem and norm_stem in existing_source_stems)
+            ):
                 skipped_count += 1
                 continue
 
@@ -344,6 +386,10 @@ def api_add_results_to_db(event_id: str, payload: AddToDbPayload) -> dict[str, A
             dest = pdir / new_fname
             dest.write_bytes(raw_bytes)
             existing_hashes.add(sha)
+            if fp:
+                existing_fingerprints.add(fp)
+            if norm_stem:
+                existing_source_stems.add(norm_stem)
 
             info = _extract_cached_ref_info(index_data, file_lookup, fname, kind)
             if info is None:
@@ -370,6 +416,7 @@ def api_add_results_to_db(event_id: str, payload: AddToDbPayload) -> dict[str, A
             new_records.append(
                 {
                     "filename": new_fname,
+                    "source_filename": fname,
                     "face_count": info["face_count"],
                     "faces": info["faces"],
                     "selected_face_idx": sel_idx,

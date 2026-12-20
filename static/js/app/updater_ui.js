@@ -48,6 +48,81 @@
     trigger.setAttribute("aria-expanded", String(state.updateExpanded));
   }
 
+  function renderInlineMarkdown(escapedLine) {
+    return escapedLine
+      .replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  }
+
+  function renderReleaseMarkdown(rawMd) {
+    const esc = window.FFComponents.escapeHtml;
+    const lines = String(rawMd || "").replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    let inList = false;
+    let inCode = false;
+    let codeBuf = [];
+
+    const closeList = () => {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+    };
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (trimmed.startsWith("```")) {
+        closeList();
+        if (inCode) {
+          out.push(`<pre class="md-code-block"><code>${esc(codeBuf.join("\n"))}</code></pre>`);
+          codeBuf = [];
+          inCode = false;
+        } else {
+          inCode = true;
+          codeBuf = [];
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(rawLine);
+        continue;
+      }
+      if (!trimmed) {
+        closeList();
+        continue;
+      }
+      const hMatch = trimmed.match(/^#{1,4}\s+(.+)$/);
+      if (hMatch) {
+        closeList();
+        out.push(`<h4 class="md-heading">${renderInlineMarkdown(esc(hMatch[1]))}</h4>`);
+        continue;
+      }
+      const liMatch = trimmed.match(/^[-*]\s+(.+)$/);
+      if (liMatch) {
+        if (!inList) {
+          out.push('<ul class="md-list">');
+          inList = true;
+        }
+        out.push(`<li>${renderInlineMarkdown(esc(liMatch[1]))}</li>`);
+        continue;
+      }
+      const qMatch = trimmed.match(/^>\s*(.+)$/);
+      if (qMatch) {
+        closeList();
+        out.push(`<blockquote class="md-quote">${renderInlineMarkdown(esc(qMatch[1]))}</blockquote>`);
+        continue;
+      }
+      closeList();
+      out.push(`<p class="md-para">${renderInlineMarkdown(esc(trimmed))}</p>`);
+    }
+    if (inCode && codeBuf.length) {
+      out.push(`<pre class="md-code-block"><code>${esc(codeBuf.join("\n"))}</code></pre>`);
+    }
+    closeList();
+    return out.join("");
+  }
+
   function renderUpdateWidget() {
     renderAppVersion();
     const widget = $("update-widget");
@@ -95,10 +170,10 @@
     if (notesEl) {
       const notes = String(info.notes || "").trim();
       if (notes) {
-        notesEl.textContent = notes;
+        notesEl.innerHTML = renderReleaseMarkdown(notes);
         notesEl.classList.remove("hidden");
       } else {
-        notesEl.textContent = "";
+        notesEl.innerHTML = "";
         notesEl.classList.add("hidden");
       }
     }

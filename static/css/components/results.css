@@ -100,7 +100,13 @@
   will-change: transform;
 }
 .lightbox-media-frame.is-zoomed {
-  cursor: zoom-out;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+.lightbox-media-frame.is-zoomed.is-dragging {
+  cursor: grabbing;
+  transition: none;
 }
 .lightbox-media-frame img {
   width: 100%;
@@ -108,6 +114,8 @@
   object-fit: contain;
   display: block;
   border-radius: 8px;
+  -webkit-user-drag: none;
+  user-select: none;
 }
 
 .lightbox-header-copy {
@@ -250,7 +258,8 @@
   position: absolute;
   top: -11px;
   left: 50%;
-  transform: translateX(-50%);
+  transform: translateX(-50%) scale(var(--lb-inv-scale, 1));
+  transform-origin: center bottom;
   white-space: nowrap;
   font-size: 0.68rem;
   font-weight: 700;

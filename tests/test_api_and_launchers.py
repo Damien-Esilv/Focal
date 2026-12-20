@@ -489,6 +489,18 @@ def test_antibot_detection_and_add_results_to_db(tmp_path: Path, monkeypatch):
     assert r2.status_code == 200
     assert r2.json()["added"] == 0 and r2.json()["skipped"] == 1
 
+    # Re-exporting with modified EXIF metadata (different SHA-1 bytes, same pixels)
+    # must STILL be detected as a duplicate and skipped
+    import hashlib
+    from core.geo_exif import write_jpeg_exif_tags
+
+    before_sha = hashlib.sha1(photo_path.read_bytes()).hexdigest()
+    assert write_jpeg_exif_tags(photo_path, ["Alice", "Gala"]) is True
+    assert hashlib.sha1(photo_path.read_bytes()).hexdigest() != before_sha
+    r3 = client.post("/api/events/evt_db_test/results/add-to-db", json={"person_id": "prs_alice"})
+    assert r3.status_code == 200
+    assert r3.json()["added"] == 0 and r3.json()["skipped"] == 1
+
 
 def test_add_to_db_uses_cached_embeddings_without_inference(tmp_path: Path, monkeypatch):
     import core.storage as st

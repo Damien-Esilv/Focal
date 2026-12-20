@@ -263,25 +263,11 @@ class FaceEngine:
 
     @staticmethod
     def load_image_bgr(path: Path) -> np.ndarray | None:
-        """Load image with EXIF orientation correction -> BGR numpy array (tiered fast JPEG DCT decode)."""
+        """Load image at full original resolution with EXIF orientation correction -> BGR numpy array."""
         try:
-            decode_flag = cv2.IMREAD_COLOR
-            try:
-                with Image.open(path) as hdr:
-                    fmt = (hdr.format or "").upper()
-                    w, h = hdr.size
-                    long_edge = max(w, h)
-                    if fmt in ("JPEG", "MPO"):
-                        if long_edge >= 4800:
-                            decode_flag = cv2.IMREAD_REDUCED_COLOR_4
-                        elif long_edge >= 2400:
-                            decode_flag = cv2.IMREAD_REDUCED_COLOR_2
-            except Exception:
-                pass
-
             raw = np.fromfile(str(path), dtype=np.uint8)
             if raw.size > 0:
-                bgr = cv2.imdecode(raw, decode_flag)
+                bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
                 if bgr is not None and bgr.size > 0:
                     return bgr
         except Exception:

@@ -15,7 +15,7 @@ from core.config import APP_VERSION, GITHUB_REPO, PROJECT_ROOT
 
 _CACHE_TTL_SEC = 900.0  # 15 minutes — avoids hitting GitHub unauthenticated rate limits
 _REQUEST_TIMEOUT_SEC = 4.0
-_MAX_NOTES_CHARS = 1200
+_MAX_NOTES_CHARS = 4000
 
 _cache_lock = threading.Lock()
 _cached_result: dict[str, Any] | None = None
