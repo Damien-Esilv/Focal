@@ -238,10 +238,14 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
 
 
 def _pip(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    extra: list[str] = []
-    if args and args[0] == "install":
-        extra = ["--retries", "10", "--timeout", "60"]
-    cmd = [sys.executable, "-m", "pip", *args[:1], *extra, *args[1:]]
+    uv_bin = shutil.which("uv")
+    if uv_bin and args and args[0] in ("install", "uninstall"):
+        cmd = [uv_bin, "pip", args[0], "--python", sys.executable, *args[1:]]
+    else:
+        extra: list[str] = []
+        if args and args[0] == "install":
+            extra = ["--retries", "10", "--timeout", "60"]
+        cmd = [sys.executable, "-m", "pip", *args[:1], *extra, *args[1:]]
     proc = subprocess.run(cmd, check=False)
     if check and proc.returncode != 0:
         print(
@@ -389,11 +393,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Focal cross-platform runtime installer")
     parser.add_argument("--install-deps", action="store_true", help="Install base requirements without bloat first")
     parser.add_argument("--cpu-only", action="store_true", help="Force CPU ONNX Runtime (e.g. CI)")
+    parser.add_argument(
+        "--directml",
+        action="store_true",
+        help="Install onnxruntime-directml for Windows GPU builds (skips live GPU probe on headless CI runners)",
+    )
     args = parser.parse_args()
 
     if args.install_deps:
         install_base_dependencies()
-    provider = install_best_runtime(cpu_only=args.cpu_only)
+    if args.directml:
+        _uninstall_conflicting_ort()
+        _pip(["install", "onnxruntime-directml>=1.19.0"])
+        provider = "DmlExecutionProvider"
+    else:
+        provider = install_best_runtime(cpu_only=args.cpu_only)
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     print(f"[Focal] Runtime ready: Python {py_ver} · Active provider: {provider}")
     return 0

@@ -47,4 +47,11 @@ This document defines mandatory software engineering rules for all human and AI-
   1. `.venv/bin/python -m compileall -q app.py core routes tests scripts`
   2. `find static/js -name '*.js' -print0 | xargs -0 -n1 node --check`
   3. `FOCAL_DATA_DIR="$(mktemp -d)" FOCAL_NO_AUTO_SHUTDOWN=1 FOCAL_OFFLINE_TESTS=1 .venv/bin/pytest -v`
-  4. `cd src-tauri && cargo check` (when Rust/Tauri files are touched)
+  4. `cd src-tauri && cargo check --locked` (when Rust/Tauri files are touched)
+
+## 8. Cost, Space & Performance by Default (Proactive Engineering)
+- **Never wait to be asked to optimize**: design every feature, endpoint, bundle, and CI workflow for minimal disk footprint, minimal latency, and minimal compute cost from the very first implementation.
+- **Lean bundles**: include strictly runtime assets in packaged builds; never bundle documentation (`README.md`), README screenshots, tests, dev tooling, or temporary data inside compiled apps.
+- **Fast startup & lazy loading**: use `--onedir` (zero per-launch extraction overhead) for frozen desktop backends, lazy-load heavy ML/AI libraries only when inference is actually needed, and keep validation/probe endpoints stateless and decoupled from database writes.
+- **Unified single-folder storage**: store all user data, caches, logs, and AI models inside a single OS-standard `DATA_DIR` so backup and uninstallation are trivial across macOS, Windows, and Linux.
+- **Parallel, cached CI/CD**: split independent checks (lint/static, unit tests, Rust check) into parallel jobs, cancel superseded runs with `concurrency`, cache package managers (`uv`, `rust-cache`, `npm`), and avoid redundant work on build runners.
