@@ -57,6 +57,12 @@ No Python, no Terminal, no coding required:
    - **Linux (64-bit):** `Focal_*_amd64.deb` (Ubuntu/Debian) or `Focal-*.x86_64.rpm` (Fedora/RHEL)
 3. Install and launch **Focal**. On first launch, Focal automatically downloads the facial recognition model with a live progress bar.
 
+> **macOS (Apple Silicon / Sequoia+):** Because Focal is free, open-source, and not notarized with a paid Apple Developer ID ($99/year), macOS may display *"Focal is damaged and can't be opened"* when downloaded from a browser. After dragging `Focal.app` into `/Applications`, run once in Terminal:
+> ```bash
+> xattr -cr /Applications/Focal.app
+> ```
+> Then open Focal normally.
+
 ---
 
 ## Quick Start (From Source / Browser Mode)

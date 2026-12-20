@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -67,6 +69,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Speed up Windows build (exclude workspace from Defender real-time scan)
         if: matrix.platform == 'windows-latest'
@@ -130,6 +134,9 @@ jobs:
           TAG_NOTES="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" 2>/dev/null || true)"
           if [ -z "$TAG_NOTES" ]; then
             TAG_NOTES="Download the installer for your OS below (macOS Apple Silicon with CoreML, macOS Intel, Windows with DirectML GPU, or Linux — no Python required)."
+          fi
+          if ! printf '%s' "$TAG_NOTES" | grep -q "xattr -cr"; then
+            TAG_NOTES="$TAG_NOTES"$'\n\n> **macOS:** If macOS says *"Focal is damaged and can'\''t be opened"* (unsigned open-source app), drag `Focal.app` to `/Applications` and run once in Terminal: `xattr -cr /Applications/Focal.app`'
           fi
           {
             echo "notes<<EOF_NOTES"
