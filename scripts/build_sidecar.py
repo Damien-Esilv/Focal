@@ -23,6 +23,18 @@ def build_sidecar() -> Path:
     dist_dir = PROJECT_ROOT / "build" / "sidecar-dist"
     work_dir = PROJECT_ROOT / "build" / "sidecar-work"
 
+    # Bundle strictly runtime assets (exclude README screenshots & docs to keep app lean)
+    runtime_assets = [
+        ("logo.png", "assets"),
+        ("grain.png", "assets"),
+        ("icon.ico", "assets"),
+    ]
+    asset_args: list[str] = []
+    for fname, dest in runtime_assets:
+        src = PROJECT_ROOT / "assets" / fname
+        if src.exists():
+            asset_args.extend(["--add-data", f"{src}{sep}{dest}"])
+
     cmd = [
         sys.executable,
         "-m",
@@ -40,8 +52,7 @@ def build_sidecar() -> Path:
         str(work_dir),
         "--add-data",
         f"{PROJECT_ROOT / 'static'}{sep}static",
-        "--add-data",
-        f"{PROJECT_ROOT / 'assets'}{sep}assets",
+        *asset_args,
         "--hidden-import",
         "app",
         "--hidden-import",
