@@ -22,7 +22,6 @@
     const ping = () => {
       fetch(`/api/heartbeat?client_id=${encodeURIComponent(CLIENT_ID)}`, {
         method: "POST",
-        keepalive: true,
       })
         .then((r) => {
           if (r.ok) {
@@ -41,6 +40,13 @@
     ping();
     const timer = setInterval(ping, 5000);
 
+    const onReturn = () => {
+      if (document.visibilityState === "visible") ping();
+    };
+    document.addEventListener("visibilitychange", onReturn);
+    window.addEventListener("focus", ping);
+    window.addEventListener("pageshow", ping);
+
     const notifyClosed = () => {
       const url = `/api/tab-closed?client_id=${encodeURIComponent(CLIENT_ID)}`;
       if (navigator.sendBeacon) {
@@ -52,7 +58,12 @@
     window.addEventListener("pagehide", notifyClosed);
     window.addEventListener("beforeunload", notifyClosed);
 
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onReturn);
+      window.removeEventListener("focus", ping);
+      window.removeEventListener("pageshow", ping);
+    };
   }
 
   window.FFApi = { request, initHeartbeat };

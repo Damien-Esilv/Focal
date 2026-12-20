@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Focal"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
+GITHUB_REPO = "Damien-Esilv/Focal"
 DEFAULT_PORT = 8765
 DEFAULT_THRESHOLD = 0.42
 DEFAULT_PET_THRESHOLD = 0.50

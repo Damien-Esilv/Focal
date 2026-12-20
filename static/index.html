@@ -103,6 +103,10 @@
     <div class="drawer-footer">
       <button id="btn-open-settings" class="btn-outline-light btn-drawer-settings" type="button" data-i18n="btn_open_settings">Settings &amp; AI Models</button>
       <button id="btn-stop-server" class="btn-stop-server" type="button" data-i18n="btn_stop_server">Stop server</button>
+      <div class="drawer-version-row">
+        <span id="drawer-app-version" class="drawer-version-text"></span>
+        <button id="btn-check-updates" class="drawer-check-updates" type="button" data-i18n="btn_check_updates">Check for updates</button>
+      </div>
     </div>
   </aside>
 
@@ -111,6 +115,38 @@
     <span class="dot dot-red" aria-hidden="true"></span>
     <span data-i18n="server_stopped_banner">Local server stopped. You can close this tab or relaunch Focal.app anytime.</span>
   </div>
+
+  <!-- Top-Right Update Available Floating Card (Antigravity-style) -->
+  <aside id="update-widget" class="update-widget hidden" role="status" aria-live="polite" aria-label="Update available">
+    <div class="update-widget-head">
+      <button id="btn-update-toggle" class="update-widget-trigger" type="button" aria-expanded="false" aria-controls="update-widget-body">
+        <span class="update-dot" aria-hidden="true"></span>
+        <span class="update-widget-meta">
+          <strong class="update-widget-title" data-i18n="update_badge_title">Update available</strong>
+          <span id="update-widget-version" class="update-widget-version"></span>
+        </span>
+        <span class="update-chevron" aria-hidden="true">▾</span>
+      </button>
+      <button id="btn-update-dismiss" class="update-dismiss-btn" type="button" data-i18n-title="btn_dismiss_update" title="Dismiss">×</button>
+    </div>
+    <div id="update-widget-body" class="update-widget-body hidden">
+      <p id="update-widget-desc" class="update-widget-desc"></p>
+      <pre id="update-widget-notes" class="update-widget-notes hidden"></pre>
+      <div class="update-cmd-block">
+        <span class="update-cmd-label" data-i18n="update_command_label">Update command</span>
+        <div class="update-cmd-row">
+          <code id="update-command-text" class="update-cmd-code"></code>
+          <button id="btn-copy-update-cmd" class="btn-wipe btn-wipe-red btn-xs" type="button">
+            <span class="btn-label" id="btn-copy-update-cmd-label" data-i18n="btn_copy">Copy</span>
+          </button>
+        </div>
+        <p id="update-cmd-hint" class="update-cmd-hint"></p>
+      </div>
+      <div class="update-widget-actions">
+        <a id="update-release-link" class="update-release-link" href="#" target="_blank" rel="noopener noreferrer" data-i18n="update_view_release">View release on GitHub →</a>
+      </div>
+    </div>
+  </aside>
 
   <!-- WIZARD VIEWS -->
   <main class="wizard-main">
@@ -868,6 +904,7 @@
   <script src="/static/js/app/state.js"></script>
   <script src="/static/js/app/events_ui.js"></script>
   <script src="/static/js/app/models_ui.js"></script>
+  <script src="/static/js/app/updater_ui.js"></script>
   <script src="/static/js/app/people_lightbox.js"></script>
   <script src="/static/js/app/results_ui.js"></script>
   <script src="/static/js/app.js"></script>

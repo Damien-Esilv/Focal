@@ -37,6 +37,9 @@
     activeModelDlTask: null,
     modelDownloadSource: null,
     autoBundleNotice: false,
+    appVersion: "",
+    updateInfo: null,
+    updateExpanded: false,
   };
 
   const $ = (id) => document.getElementById(id);

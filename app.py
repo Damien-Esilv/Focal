@@ -19,6 +19,7 @@ from core.model_hub import model_manager
 from core.pet_engine import pet_engine
 from core.pipeline import pipeline
 from core.storage import clear_all_caches, get_app_settings
+from core.updater import check_for_updates
 from routes.events import router as events_router
 from routes.models import router as models_router
 from routes.people import router as people_router
@@ -44,8 +45,8 @@ _clients_lock = threading.Lock()
 _clients: dict[str, float] = {}
 _ever_had_client = False
 _empty_since: float | None = None
-_HEARTBEAT_TTL_SEC = 15.0
-_SHUTDOWN_GRACE_SEC = 6.0
+_HEARTBEAT_TTL_SEC = 1800.0
+_SHUTDOWN_GRACE_SEC = 8.0
 
 
 def _cleanup_cache_if_enabled() -> bool:
@@ -145,8 +146,14 @@ def api_status() -> dict[str, Any]:
         "active_job_id": pipeline.get_active_job_id(),
         "default_output_dir": DEFAULT_OUTPUT_DIR,
         "platform": sys.platform,
+        "app_version": APP_VERSION,
         "settings": settings,
     }
+
+
+@app.get("/api/update-check")
+def api_update_check(force: bool = Query(False)) -> dict[str, Any]:
+    return check_for_updates(force=force)
 
 
 @app.post("/api/heartbeat")

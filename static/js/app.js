@@ -42,6 +42,7 @@
     FA.renderNewPetOwners();
     if (!$("settings-modal").classList.contains("hidden")) FA.renderSettingsModal();
     if (state.activeModelDlTask) FA.renderModelDownloadWidget(state.activeModelDlTask);
+    if (FA.renderUpdateWidget) FA.renderUpdateWidget();
     requestAnimationFrame(updateAllSliders);
   }
 
@@ -136,9 +137,14 @@
     FA.bindPeopleLightboxHandlers();
     FA.bindResultsHandlers();
     FA.bindModelsHandlers();
+    if (FA.bindUpdaterHandlers) FA.bindUpdaterHandlers();
     bindGlobalHandlers();
     window.addEventListener("resize", updateAllSliders);
     const [, status] = await Promise.all([refreshAll(), api("/api/status")]);
+    if (status && status.app_version) {
+      state.appVersion = status.app_version;
+      if (FA.renderUpdateWidget) FA.renderUpdateWidget();
+    }
     if (status && status.default_output_dir) {
       state.defaultOutputDir = status.default_output_dir;
       $("ev-output-dir").placeholder = state.defaultOutputDir;
@@ -154,6 +160,9 @@
     if (status.active_job_id) {
       goToStep(4);
       FA.attachJobStream(status.active_job_id);
+    }
+    if (FA.checkForUpdates) {
+      FA.checkForUpdates({ manual: false });
     }
     requestAnimationFrame(updateAllSliders);
   }

@@ -634,3 +634,113 @@ def test_add_to_db_adds_all_retained_matches_regardless_of_score(tmp_path: Path,
     body = r.json()
     assert body["added"] == 2
     assert len(body["people"][0]["photos"]) == 2
+
+
+def test_github_release_update_checker_and_endpoint(tmp_path: Path, monkeypatch):
+    import requests as req_mod
+
+    import core.updater as updater
+    from core.config import APP_VERSION
+
+    assert updater.parse_version("v1.2.0") == (1, 2, 0)
+    assert updater.parse_version("1.10.2-beta.1") == (1, 10, 2)
+    assert updater.is_newer_version("v1.10.0", "1.2.0") is True
+    assert updater.is_newer_version("v1.2", "1.2.0") is False
+    assert updater.is_newer_version("v1.1.9", "1.2.0") is False
+
+    fake_root = tmp_path / "Focal App"
+    fake_root.mkdir()
+    cmd_mac_zip = updater.build_update_command(is_git_repo=False, platform="darwin", project_root=fake_root)
+    assert "git pull" not in cmd_mac_zip and "./install.sh" in cmd_mac_zip
+    cmd_mac_git = updater.build_update_command(is_git_repo=True, platform="darwin", project_root=fake_root)
+    assert "git pull --ff-only" in cmd_mac_git and "./install.sh" in cmd_mac_git
+    assert f"'{fake_root}'" in cmd_mac_git
+    cmd_win_git = updater.build_update_command(is_git_repo=True, platform="win32", project_root=fake_root)
+    assert "cd /d" in cmd_win_git and "git pull --ff-only" in cmd_win_git and "install.bat" in cmd_win_git
+
+    # Offline test mode bypasses HTTP
+    updater.reset_update_cache()
+    monkeypatch.setenv("FOCAL_OFFLINE_TESTS", "1")
+    client = TestClient(app)
+    r_status = client.get("/api/status")
+    assert r_status.status_code == 200
+    assert r_status.json()["app_version"] == APP_VERSION
+    r_off_mode = client.get("/api/update-check")
+    assert r_off_mode.status_code == 200
+    assert r_off_mode.json()["checked"] is False
+    assert r_off_mode.json()["available"] is False
+    assert r_off_mode.json()["reason"] == "offline_mode"
+
+    # Mock GitHub Releases API
+    monkeypatch.delenv("FOCAL_OFFLINE_TESTS", raising=False)
+    calls = {"n": 0}
+    mode = {"state": "newer"}
+
+    class _FakeResp:
+        def __init__(self, code: int, payload: dict):
+            self.status_code = code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def _fake_get(url, headers=None, timeout=None):
+        calls["n"] += 1
+        assert "/releases/latest" in url
+        if mode["state"] == "newer":
+            return _FakeResp(
+                200,
+                {
+                    "tag_name": "v9.9.0",
+                    "name": "Focal 9.9.0",
+                    "html_url": "https://github.com/Damien-Esilv/Focal/releases/tag/v9.9.0",
+                    "published_at": "2026-12-20T09:00:00Z",
+                    "body": "- Faster face scan\n- Bug fixes",
+                },
+            )
+        if mode["state"] == "same":
+            return _FakeResp(200, {"tag_name": f"v{APP_VERSION}", "name": f"Focal {APP_VERSION}"})
+        if mode["state"] == "404":
+            return _FakeResp(404, {"message": "Not Found"})
+        raise req_mod.ConnectionError("network down")
+
+    monkeypatch.setattr(updater.requests, "get", _fake_get)
+    updater.reset_update_cache()
+
+    r1 = client.get("/api/update-check").json()
+    assert r1["checked"] is True
+    assert r1["available"] is True
+    assert r1["latest_version"] == "9.9.0"
+    assert r1["reason"] == "update_available"
+    assert "Faster face scan" in r1["notes"]
+    assert r1["release_url"].endswith("/v9.9.0")
+    assert r1["update_command"]
+    assert calls["n"] == 1
+
+    # Second call uses cache
+    r2 = client.get("/api/update-check").json()
+    assert r2["available"] is True
+    assert calls["n"] == 1
+
+    # force=true bypasses cache
+    mode["state"] = "same"
+    r3 = client.get("/api/update-check?force=true").json()
+    assert r3["checked"] is True
+    assert r3["available"] is False
+    assert r3["reason"] == "up_to_date"
+    assert calls["n"] == 2
+
+    # 404 (no releases published yet)
+    mode["state"] = "404"
+    r4 = client.get("/api/update-check?force=true").json()
+    assert r4["checked"] is True
+    assert r4["available"] is False
+    assert r4["reason"] == "no_releases"
+
+    # Network failure is graceful
+    mode["state"] = "error"
+    r5 = client.get("/api/update-check?force=true").json()
+    assert r5["checked"] is False
+    assert r5["available"] is False
+    assert r5["reason"] == "offline"
+
