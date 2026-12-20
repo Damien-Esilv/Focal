@@ -59,7 +59,7 @@ jobs:
             runtime_flag: "--directml"
           - label: Linux x64
             platform: ubuntu-22.04
-            args: ""
+            args: "--bundles deb,rpm"
             runtime_flag: "--cpu-only"
 
     runs-on: ${{ matrix.platform }}

@@ -54,7 +54,7 @@ No Python, no Terminal, no coding required:
    - **macOS (Apple Silicon M1/M2/M3/M4):** `Focal_*_aarch64.dmg`
    - **macOS (Intel):** `Focal_*_x64.dmg`
    - **Windows (64-bit):** `Focal_*_x64-setup.exe` (or `.msi`)
-   - **Linux (64-bit):** `Focal_*_amd64.AppImage` or `.deb`
+   - **Linux (64-bit):** `Focal_*_amd64.deb` (Ubuntu/Debian) or `Focal-*.x86_64.rpm` (Fedora/RHEL)
 3. Install and launch **Focal**. On first launch, Focal automatically downloads the facial recognition model with a live progress bar.
 
 ---
