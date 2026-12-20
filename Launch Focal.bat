@@ -2,55 +2,49 @@
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
-set PORT=8765
-set URL=http://127.0.0.1:%PORT%
+set "PORT=8765"
+set "URL=http://127.0.0.1:%PORT%"
+set "SILENT=0"
+if /I "%~1"=="--silent" set "SILENT=1"
 
-:: If server is already running, just open the browser immediately
-powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 '%URL%/api/status' | Out-Null; exit 0 } catch { exit 1 }" >nul 2>&1
-if %errorlevel%==0 (
+:: If server is already running, open the browser immediately
+powershell -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 '%URL%/api/status'; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
+if !errorlevel!==0 (
     start "" "%URL%"
     exit /b 0
 )
 
-:: First-time setup if .venv does not exist
+:: First-time setup if .venv does not exist (delegates to install.bat as single source of truth)
 if not exist ".venv\Scripts\python.exe" (
-    echo [Focal] Creating Python virtual environment...
-    where py >nul 2>&1
-    if %errorlevel%==0 (
-        py -3.12 -m venv .venv 2>nul || py -3.11 -m venv .venv 2>nul || py -3.10 -m venv .venv 2>nul || py -3 -m venv .venv
-    ) else (
-        python -m venv .venv
-    )
-    if not exist ".venv\Scripts\python.exe" (
-        echo [Focal] ERROR: Python 3.10-3.12 is required. Download it from https://www.python.org/downloads/
-        pause
+    call "%~dp0install.bat" --no-pause
+    if !errorlevel! neq 0 (
+        if "!SILENT!"=="1" (
+            powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('Focal setup failed. Please run install.bat to see the full error details.', 'Focal', 'OK', 'Error')" >nul 2>&1
+        ) else (
+            pause
+        )
         exit /b 1
     )
-    echo [Focal] Detecting hardware and installing minimal required dependencies...
-    .venv\Scripts\python.exe scripts\setup_runtime.py --install-deps
-    if errorlevel 1 (
-        echo [Focal] Setup failed. Check the messages above and ensure Python 3.10-3.12 is installed.
-        pause
-        exit /b 1
-    )
-    powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\create_windows_shortcut.ps1" >nul 2>&1 || ver >nul
 )
 
 if not exist "data" mkdir data
 
-:: Launch uvicorn silently using pythonw.exe (no console window)
-start "" /b ".venv\Scripts\pythonw.exe" -m uvicorn app:app --host 127.0.0.1 --port %PORT%
+:: Launch Focal silently via run_server.py (redirects stdout/stderr to data\server.log so pythonw.exe never crashes)
+set "PY_RUNNER=.venv\Scripts\pythonw.exe"
+if not exist "!PY_RUNNER!" set "PY_RUNNER=.venv\Scripts\python.exe"
+start "" /b "!PY_RUNNER!" "scripts\run_server.py" --port %PORT% --headless
 
-:: Wait up to 15s for server readiness, then open default browser
-for /L %%i in (1,1,40) do (
-    powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 '%URL%/api/status' | Out-Null; exit 0 } catch { exit 1 }" >nul 2>&1
-    if !errorlevel!==0 (
-        start "" "%URL%"
-        exit /b 0
-    )
-    timeout /t 1 /nobreak >nul
+:: Single fast PowerShell readiness poll (300ms interval, up to 25s)
+powershell -NoProfile -Command "$deadline = (Get-Date).AddSeconds(25); while ((Get-Date) -lt $deadline) { try { $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 '%URL%/api/status'; if ($r.StatusCode -eq 200) { exit 0 } } catch {}; Start-Sleep -Milliseconds 300 }; exit 1" >nul 2>&1
+if !errorlevel!==0 (
+    start "" "%URL%"
+    exit /b 0
 )
 
-echo [Focal] Server took too long to start. Check your Python installation.
-if not "%1"=="--silent" pause
+echo [Focal] Server failed to start within 25s. Check data\server.log for crash details.
+if "!SILENT!"=="1" (
+    powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('Focal could not start the local server.' + [Environment]::NewLine + [Environment]::NewLine + 'Check data\server.log inside your Focal folder for the exact error.', 'Focal - Launch Error', 'OK', 'Warning')" >nul 2>&1
+) else (
+    pause
+)
 exit /b 1

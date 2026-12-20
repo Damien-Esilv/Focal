@@ -102,6 +102,10 @@ class FaceEngine:
         accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
         kwargs: dict[str, Any] = {"name": model_name, "providers": providers}
+        if "root" in params or accepts_kwargs:
+            from core import config as cfg
+
+            kwargs["root"] = str(cfg.INSIGHTFACE_ROOT)
         if "allowed_modules" in params or accepts_kwargs:
             kwargs["allowed_modules"] = ["detection", "recognition"]
         if accepts_kwargs:

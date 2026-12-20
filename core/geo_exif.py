@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -171,6 +172,49 @@ def map_time_to_event_window(orig_time: time, start_dt: datetime, end_dt: dateti
         return 0.0
 
     return min(candidates, key=dist_to_window)
+
+
+_SERIES_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*?)[-_]?\d+")
+_NATURAL_TOKEN_RE = re.compile(r"(\d+)")
+
+
+def _natural_sort_key(name: str) -> list[tuple[int, Any]]:
+    parts = _NATURAL_TOKEN_RE.split(name.lower())
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts]
+
+
+def build_chronological_positions(filenames: list[str]) -> dict[str, tuple[int, int]]:
+    """
+    Compute (series_index, series_total) per photo for EXIF interpolation when EXIF is missing.
+
+    - Groups photos by camera/photographer filename prefix (e.g. `PTR_`, `ShootBureauDVJ-`, `yellow-`)
+      when a series has >= 2 photos, because multiple photographers shoot the same event concurrently.
+    - Uses natural numeric ordering within each series (`yellow-16` before `yellow-148`) instead of
+      lexicographic string ordering.
+    """
+    if not filenames:
+        return {}
+
+    groups: dict[str, list[str]] = {}
+    for fn in filenames:
+        stem = Path(fn).stem
+        m = _SERIES_PREFIX_RE.match(stem)
+        prefix = m.group(1).lower() if m else "__default__"
+        groups.setdefault(prefix, []).append(fn)
+
+    # Merge singleton prefixes into __default__ so isolated filenames don't all clamp to start_dt
+    merged: dict[str, list[str]] = {}
+    for prefix, items in groups.items():
+        target_key = prefix if (prefix != "__default__" and len(items) >= 2) else "__default__"
+        merged.setdefault(target_key, []).extend(items)
+
+    positions: dict[str, tuple[int, int]] = {}
+    for items in merged.values():
+        ordered = sorted(items, key=_natural_sort_key)
+        total = max(len(ordered), 1)
+        for idx, fn in enumerate(ordered):
+            positions[fn] = (idx, total)
+    return positions
 
 
 def resolve_photo_datetime(

@@ -10,7 +10,7 @@
 
   async function deleteEventById(ev) {
     if (!ev) return;
-    if (!confirm(t("confirm_delete_event", { name: ev.name }))) return;
+    if (!(await FA.confirmDialog(t("confirm_delete_event", { name: ev.name })))) return;
     await api(`/api/events/${ev.id}`, { method: "DELETE" });
     if (state.activeEventId === ev.id) {
       state.activeEventId = null;
@@ -22,7 +22,7 @@
 
   async function renameEventById(ev) {
     if (!ev) return;
-    const next = prompt(t("prompt_rename_event"), ev.name || "");
+    const next = await FA.promptDialog(t("prompt_rename_event"), ev.name || "");
     if (!next || !next.trim() || next.trim() === ev.name) return;
     const updated = await api(`/api/events/${ev.id}`, {
       method: "PUT",
@@ -89,7 +89,7 @@
           },
           onClearCache: async (chosen) => {
             try {
-              if (!confirm(t("confirm_clear_cache"))) return;
+              if (!(await FA.confirmDialog(t("confirm_clear_cache")))) return;
               await api(`/api/events/${chosen.id}/cache`, { method: "DELETE" });
               await FA.refreshAll();
               showToast(t("toast_cache_cleared"));
@@ -306,9 +306,7 @@
   function renderActiveEventForm() {
     const ev = activeEvent();
     const heroTitle = ev ? ev.name : t("default_hero_title");
-    const pillTitle = ev ? ev.name : t("no_event");
     $("active-event-heading").textContent = heroTitle;
-    $("hero-event-pill-label").textContent = pillTitle;
     $("people-section-desc").textContent = t("people_section_desc", { event: ev ? ev.name : t("default_hero_title") });
     $("btn-delete-event").disabled = !ev;
     if (!ev) {
@@ -467,7 +465,6 @@
     if (idx !== -1) state.events[idx] = updated;
     renderEventList();
     $("active-event-heading").textContent = updated.name;
-    $("hero-event-pill-label").textContent = updated.name;
     $("people-section-desc").textContent = t("people_section_desc", { event: updated.name });
     updateOutputTreePreview();
     if (!silent) {
@@ -485,8 +482,8 @@
   }
 
   function openAccessModal(ev, url, probeRes) {
-    pendingProbeContext = { eventId: ev.id, url };
-    $("access-code-input").value = ev.access_code || "";
+    pendingProbeContext = { eventId: ev ? ev.id : null, url };
+    $("access-code-input").value = (ev && ev.access_code) || "";
     const isPasswordReason =
       probeRes && (probeRes.access_reason === "password_form" || probeRes.access_reason === "http_auth" || probeRes.access_reason === "code_prompt");
     $("access-modal-desc").textContent = isPasswordReason ? t("access_modal_desc_locked") : t("access_modal_desc_empty");
@@ -514,31 +511,104 @@
   function formatProbeError(probe) {
     if (!probe) return t("probe_err_unreachable", { detail: "" });
     const code = probe.error_code || (probe.antibot_detected ? "antibot" : probe.password_failed ? "wrong_password" : "");
+    if (code === "empty_source") return t("probe_err_empty_source");
+    if (code === "folder_not_found") return t("probe_err_folder_not_found");
+    if (code === "folder_empty") return t("probe_err_folder_empty");
     if (code === "antibot") return t("probe_err_antibot", { provider: probe.antibot_provider || "Anti-bot / CAPTCHA" });
     if (code === "wrong_password") return t("probe_err_wrong_password");
     if (code === "timeout") return t("probe_err_timeout");
     if (code === "http_error") return t("probe_err_http", { status: probe.status_code || probe.error || "?" });
+    if (code === "cloud_auth_required") return t("probe_err_cloud_auth");
     if (code === "no_photos") return t("probe_err_no_photos");
     return t("probe_err_unreachable", { detail: probe.error || "" }).trim();
   }
 
+  async function commitDraftEventFromProbe(stype, rawSource, probe, accessCode = "") {
+    const typedName = $("ev-name").value.trim();
+    const suggested = (probe && probe.suggested_title ? String(probe.suggested_title) : "").trim();
+    const finalName = !isGenericEventName(typedName) ? typedName : suggested || t("default_hero_title");
+    const detectedSubs = (probe && Array.isArray(probe.subgalleries)) ? probe.subgalleries : [];
+    const selectedSubs = detectedSubs.map((s) => s.url).filter(Boolean);
+    const created = await api("/api/events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: finalName,
+        source_type: stype,
+        source: (probe && probe.resolved_path) || rawSource,
+        quality_choices: (probe && Array.isArray(probe.quality_choices)) ? probe.quality_choices : [],
+        subgalleries: detectedSubs,
+        selected_subgalleries: selectedSubs,
+        probe_warning: (probe && probe.subgallery_warning) || "",
+        access_code: accessCode || "",
+      }),
+    });
+    state.events.push(created);
+    state.activeEventId = created.id;
+    state.activeResultsPersonId = null;
+    renderEventList();
+    renderActiveEventForm();
+    FA.renderPeople();
+    return created;
+  }
+
   async function proceedFromStep1() {
     const stype = currentSourceType();
-    const rawUrl = $("hero-source-input").value.trim();
+    const rawSource = $("hero-source-input").value.trim();
     setProbeStatus("", "hidden");
-    await saveActiveEvent(true);
-    const ev = activeEvent();
-    if (stype !== "url" || !rawUrl || !ev) {
-      goToStep(2);
+
+    if (!rawSource) {
+      setProbeStatus(t("probe_err_empty_source"), "error");
       return;
     }
-    if (!/^https?:\/\//i.test(rawUrl)) {
+
+    const existingEv = activeEvent();
+    const btn = $("btn-step1-next");
+    const labelSpan = btn.querySelector('[data-i18n="btn_continue"]');
+
+    if (stype === "folder") {
+      btn.disabled = true;
+      if (labelSpan) labelSpan.textContent = t("btn_checking_source");
+      try {
+        const probe = await api("/api/probe-source", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source_type: "folder", source: rawSource }),
+        });
+        if (!probe || !probe.ok) {
+          setProbeStatus(formatProbeError(probe), "error");
+          return;
+        }
+        const resolved = probe.resolved_path || rawSource;
+        $("ev-source-folder").value = resolved;
+        $("hero-source-input").value = resolved;
+        if (existingEv) {
+          if (probe.suggested_title && isGenericEventName($("ev-name").value)) {
+            $("ev-name").value = probe.suggested_title;
+          }
+          await saveActiveEvent(true);
+        } else {
+          await commitDraftEventFromProbe("folder", resolved, probe);
+        }
+        goToStep(2);
+      } catch (err) {
+        setProbeStatus(t("probe_err_unreachable", { detail: (err && err.message) || "" }).trim(), "error");
+      } finally {
+        btn.disabled = false;
+        if (labelSpan) labelSpan.textContent = t("btn_continue");
+      }
+      return;
+    }
+
+    if (!/^https?:\/\//i.test(rawSource)) {
       setProbeStatus(t("probe_err_invalid_url"), "error");
       return;
     }
 
-    const btn = $("btn-step1-next");
-    const labelSpan = btn.querySelector('[data-i18n="btn_continue"]');
+    if (existingEv) {
+      await saveActiveEvent(true);
+    }
+
     btn.disabled = true;
     if (labelSpan) labelSpan.textContent = t("btn_checking_source");
     setProbeStatus(t("probe_status_images"), "probing");
@@ -548,14 +618,20 @@
     }, 900);
 
     try {
-      const probe = await api(`/api/events/${ev.id}/probe`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: rawUrl }),
-      });
+      const probe = existingEv
+        ? await api(`/api/events/${existingEv.id}/probe`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: rawSource }),
+          })
+        : await api("/api/probe-source", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ source_type: "url", source: rawSource }),
+          });
       finished = true;
-      if (probe && probe.event) {
-        const idx = state.events.findIndex((e) => e.id === ev.id);
+      if (existingEv && probe && probe.event) {
+        const idx = state.events.findIndex((e) => e.id === existingEv.id);
         if (idx !== -1) state.events[idx] = probe.event;
         renderQualityOptions(probe.event);
         renderSubgalleriesUI(probe.event);
@@ -567,7 +643,7 @@
       if (!probe || !probe.ok) {
         if (probe && probe.needs_access_code && probe.error_code !== "wrong_password") {
           setProbeStatus(t("probe_status_locked"), "error");
-          openAccessModal((probe && probe.event) || ev, rawUrl, probe);
+          openAccessModal((probe && probe.event) || existingEv || null, rawSource, probe);
           return;
         }
         setProbeStatus(formatProbeError(probe), "error");
@@ -575,15 +651,21 @@
       }
       if (probe.needs_access_code && (probe.photo_count || 0) < 3) {
         setProbeStatus(t("probe_status_locked"), "error");
-        openAccessModal(probe.event || ev, rawUrl, probe);
+        openAccessModal((probe && probe.event) || existingEv || null, rawSource, probe);
         return;
       }
       if (Array.isArray(probe.subgalleries) && probe.subgalleries.length > 0) {
+        if (!existingEv) {
+          await commitDraftEventFromProbe("url", rawSource, probe);
+        }
         $("step1-subgalleries-panel").classList.remove("hidden");
         setProbeStatus(t("probe_status_ok_subgalleries", { count: probe.subgalleries.length }), "ok");
         return;
       }
       if ((probe.photo_count || 0) > 0) {
+        if (!existingEv) {
+          await commitDraftEventFromProbe("url", rawSource, probe);
+        }
         if (probe.subgallery_warning) {
           setProbeStatus(t("probe_subgallery_warning", { detail: probe.subgallery_warning }), "warn");
         } else {
@@ -614,6 +696,24 @@
     } catch {}
   }
 
+  function isGenericEventName(name) {
+    const n = String(name || "").trim().toLowerCase();
+    return !n || n === "nouvel événement" || n === "new event" || n === "your project" || n === "mon projet";
+  }
+
+  function createNewEventDirect() {
+    state.activeEventId = null;
+    state.activeResultsPersonId = null;
+    setProbeStatus("", "hidden");
+    renderEventList();
+    renderActiveEventForm();
+    FA.renderPeople();
+    setDrawerOpen(false);
+    goToStep(1);
+    const input = $("hero-source-input");
+    if (input) input.focus();
+  }
+
   async function pickSourceFolder() {
     try {
       const promptText = encodeURIComponent(t("prompt_pick_source"));
@@ -622,7 +722,14 @@
         setSourceTypeUI("folder");
         $("ev-source-folder").value = res.path;
         $("hero-source-input").value = res.path;
-        await saveActiveEvent(true);
+        setProbeStatus("", "hidden");
+        const folderName = res.path.replace(/[/\\]+$/, "").split(/[/\\]/).pop() || "";
+        if (folderName && isGenericEventName($("ev-name").value)) {
+          $("ev-name").value = folderName.replace(/[_-]+/g, " ").trim();
+        }
+        if (activeEvent()) {
+          await saveActiveEvent(true);
+        }
       }
     } catch (err) {
       showToast(err.message, true);
@@ -721,20 +828,7 @@
     $("btn-hero-pick-folder").addEventListener("click", pickSourceFolder);
     $("btn-pick-source-folder").addEventListener("click", pickSourceFolder);
 
-    $("btn-new-event").addEventListener("click", async () => {
-      const name = prompt(t("prompt_new_event"));
-      if (!name || !name.trim()) return;
-      const ev = await api("/api/events", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name.trim(), source_type: "url", source: "" }),
-      });
-      state.activeEventId = ev.id;
-      await FA.refreshAll();
-      setDrawerOpen(false);
-      goToStep(1);
-      showToast(t("toast_event_created", { name: ev.name }));
-    });
+    $("btn-new-event").addEventListener("click", createNewEventDirect);
     $("btn-delete-event").addEventListener("click", async () => {
       try {
         await deleteEventById(activeEvent());
@@ -747,7 +841,6 @@
       updateOutputTreePreview();
       const liveTitle = $("ev-name").value.trim() || "Your Project";
       $("active-event-heading").textContent = liveTitle;
-      $("hero-event-pill-label").textContent = liveTitle;
     });
     $("ev-output-dir").addEventListener("input", updateOutputTreePreview);
     $("btn-pick-output").addEventListener("click", async () => {
@@ -813,12 +906,18 @@
       if (labelEl) labelEl.textContent = t("btn_access_verifying");
       $("access-modal-error").classList.add("hidden");
       try {
-        const res = await api(`/api/events/${pendingProbeContext.eventId}/probe`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: pendingProbeContext.url, access_code: code }),
-        });
-        if (res && res.event) {
+        const res = pendingProbeContext.eventId
+          ? await api(`/api/events/${pendingProbeContext.eventId}/probe`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ url: pendingProbeContext.url, access_code: code }),
+            })
+          : await api("/api/probe-source", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ source_type: "url", source: pendingProbeContext.url, access_code: code }),
+            });
+        if (pendingProbeContext.eventId && res && res.event) {
           const idx = state.events.findIndex((e) => e.id === res.event.id);
           if (idx !== -1) state.events[idx] = res.event;
           $("ev-access-code").value = res.event.access_code || "";
@@ -834,6 +933,9 @@
           return;
         }
         if (res && res.ok && ((res.photo_count || 0) > 0 || (res.subgalleries && res.subgalleries.length) || !res.needs_access_code)) {
+          if (!pendingProbeContext.eventId) {
+            await commitDraftEventFromProbe("url", pendingProbeContext.url, res, code);
+          }
           closeAccessModal();
           showToast(t("toast_source_unlocked", { count: res.photo_count || 0 }));
           if (res.subgalleries && res.subgalleries.length > 0) {
@@ -875,6 +977,7 @@
     syncThresholdSliderFill,
     syncPetThresholdSliderFill,
     ensureActiveEvent,
+    createNewEventDirect,
     saveActiveEvent,
     closeAccessModal,
     bindEventsHandlers,

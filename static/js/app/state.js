@@ -18,6 +18,7 @@
     activeJobId: null,
     eventSource: null,
     pendingFiles: [],
+    pendingPreviewMode: "grid",
     lastModelStatus: null,
     drawerOpen: false,
     lightboxMatches: [],
@@ -85,11 +86,7 @@
 
   function setServerOnline(online) {
     state.serverOnline = online;
-    const pill = $("server-pill");
-    const txt = $("server-status-text");
     const banner = $("server-offline-banner");
-    if (pill) pill.classList.toggle("is-offline", !online);
-    if (txt) txt.textContent = online ? t("server_running") : t("server_stopped_short");
     if (banner) banner.classList.toggle("hidden", online);
   }
 
@@ -111,7 +108,9 @@
     const settingsOpen = !$("settings-modal").classList.contains("hidden");
     const accessOpen = !$("access-code-modal").classList.contains("hidden");
     const lightboxOpen = !$("lightbox").classList.contains("hidden");
-    const locked = Boolean(state.drawerOpen || settingsOpen || accessOpen || lightboxOpen);
+    const dialogEl = $("app-dialog-modal");
+    const dialogOpen = Boolean(dialogEl && !dialogEl.classList.contains("hidden"));
+    const locked = Boolean(state.drawerOpen || settingsOpen || accessOpen || lightboxOpen || dialogOpen);
     document.documentElement.classList.toggle("modal-scroll-locked", locked);
     document.body.classList.toggle("modal-scroll-locked", locked);
   }

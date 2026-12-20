@@ -46,15 +46,29 @@
     requestAnimationFrame(updateAllSliders);
   }
 
-  async function handleStopServer() {
-    if (!confirm(t("confirm_stop_server"))) return;
+  async function handleRestartServer() {
+    const btn = $("btn-restart-server");
+    const lbl = $("btn-restart-server-label");
+    if (btn) btn.disabled = true;
+    if (lbl) lbl.textContent = t("restarting_server");
     try {
-      await api("/api/shutdown", { method: "POST" });
-      setDrawerOpen(false);
-      setServerOnline(false);
-      showToast(t("server_stopped"));
-    } catch (err) {
-      showToast(err.message, true);
+      if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === "function") {
+        await window.__TAURI__.core.invoke("restart_local_server");
+        showToast(t("restarting_server"));
+        return;
+      }
+      // Browser mode: check if the user relaunched Focal locally and reconnect
+      const st = await api("/api/status");
+      if (st) {
+        setServerOnline(true);
+        await refreshAll();
+        showToast(t("server_reconnected"));
+      }
+    } catch {
+      showToast(t("server_restart_manual_hint"), true);
+    } finally {
+      if (btn) btn.disabled = false;
+      if (lbl) lbl.textContent = t("btn_restart_server");
     }
   }
 
@@ -72,9 +86,12 @@
     });
 
     $("btn-drawer-toggle").addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
-    $("btn-hero-switch-event").addEventListener("click", () => setDrawerOpen(true));
+    $("btn-hero-switch-event").addEventListener("click", () => {
+      if (FA.createNewEventDirect) FA.createNewEventDirect();
+    });
     $("drawer-backdrop").addEventListener("click", () => setDrawerOpen(false));
-    $("btn-stop-server").addEventListener("click", handleStopServer);
+    const restartBtn = $("btn-restart-server");
+    if (restartBtn) restartBtn.addEventListener("click", handleRestartServer);
 
     document.querySelectorAll(".info-tip-btn").forEach((tipBtn) => {
       tipBtn.addEventListener("click", (e) => {
@@ -133,6 +150,7 @@
     initHeartbeat((online) => setServerOnline(online));
     applyStaticTranslations();
     setServerOnline(true);
+    if (FA.bindDialogHandlers) FA.bindDialogHandlers();
     FA.bindEventsHandlers();
     FA.bindPeopleLightboxHandlers();
     FA.bindResultsHandlers();
@@ -155,6 +173,22 @@
       state.modelsStatus = status.models;
       if (status.models.active_download && status.models.active_download.task_id) {
         FA.attachModelDownloadStream(status.models.active_download.task_id);
+      } else {
+        const humanModel = (status.models.models || []).find((m) => m.id === "human_buffalo_l");
+        if (humanModel && !humanModel.installed && !humanModel.downloading) {
+          api("/api/models/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model_ids: ["human_buffalo_l"] }),
+          })
+            .then((dl) => {
+              if (dl && dl.task && dl.task.task_id) {
+                FA.renderModelDownloadWidget(dl.task);
+                FA.attachModelDownloadStream(dl.task.task_id);
+              }
+            })
+            .catch(() => {});
+        }
       }
     }
     if (status.active_job_id) {

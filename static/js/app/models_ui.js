@@ -28,6 +28,7 @@
     widget.classList.remove("hidden");
     const titleEl = $("model-dl-title");
     const pctEl = $("model-dl-overall-text");
+    const overallTrack = $("model-dl-overall-track");
     const fillEl = $("model-dl-overall-fill");
     const itemsEl = $("model-dl-items");
     const cancelBtn = $("btn-cancel-model-dl");
@@ -45,11 +46,14 @@
             ? t("model_dl_cancelled")
             : t("model_dl_running");
 
+    const items = Array.isArray(snap.items) ? snap.items : [];
+    const showOverallBar = items.length > 1;
+    if (overallTrack) overallTrack.classList.toggle("hidden", !showOverallBar);
     pctEl.textContent = `${Number(snap.overall_percent || 0).toFixed(0)} %`;
     fillEl.style.width = `${Math.max(0, Math.min(100, Number(snap.overall_percent || 0)))}%`;
 
     itemsEl.innerHTML = "";
-    for (const it of snap.items || []) {
+    for (const it of items) {
       const meta = modelDisplayMeta(it.id);
       const row = document.createElement("div");
       row.className = "model-dl-row";
@@ -182,7 +186,7 @@
         <button type="button" class="btn-danger-light settings-action-btn">${window.FFComponents.escapeHtml(t("btn_clear_one_cache"))}</button>
       `;
       row.querySelector("button").addEventListener("click", async () => {
-        if (!confirm(t("confirm_clear_cache"))) return;
+        if (!(await FA.confirmDialog(t("confirm_clear_cache")))) return;
         await api(`/api/events/${ev.id}/cache`, { method: "DELETE" });
         await FA.refreshAll();
         renderCachedEventsSection();
@@ -267,7 +271,7 @@
       delBtn.className = "btn-danger-light settings-action-btn";
       delBtn.textContent = t("btn_delete_model");
       delBtn.addEventListener("click", async () => {
-        if (!confirm(t("confirm_delete_model"))) return;
+        if (!(await FA.confirmDialog(t("confirm_delete_model")))) return;
         try {
           const res = await api(`/api/models/${encodeURIComponent(m.id)}`, { method: "DELETE" });
           state.modelsStatus = res.models;
@@ -375,7 +379,7 @@
     $("settings-modal-close").addEventListener("click", closeSettingsModal);
     $("settings-modal-backdrop").addEventListener("click", closeSettingsModal);
     $("btn-clear-all-caches").addEventListener("click", async () => {
-      if (!confirm(t("confirm_clear_all_caches"))) return;
+      if (!(await FA.confirmDialog(t("confirm_clear_all_caches")))) return;
       await api("/api/cache", { method: "DELETE" });
       await FA.refreshAll();
       renderCachedEventsSection();

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Focal"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 GITHUB_REPO = "Damien-Esilv/Focal"
 DEFAULT_PORT = 8765
 DEFAULT_THRESHOLD = 0.42
@@ -17,22 +17,39 @@ DEFAULT_PET_REID_VARIANT = "base"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_IS_FROZEN = bool(getattr(sys, "frozen", False))
+PROJECT_ROOT = (
+    Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    if _IS_FROZEN
+    else Path(__file__).resolve().parent.parent
+)
 ASSETS_DIR = PROJECT_ROOT / "assets"
 STATIC_DIR = PROJECT_ROOT / "static"
+
+
+def _default_data_dir() -> Path:
+    if not _IS_FROZEN:
+        return PROJECT_ROOT / "data"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME
+    if sys.platform == "win32":
+        return Path(os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")) / APP_NAME
+    return Path(os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")) / "focal"
+
+
 DATA_DIR = Path(
-    os.environ.get("FOCAL_DATA_DIR") or os.environ.get("FACEFINDER_DATA_DIR") or str(PROJECT_ROOT / "data")
+    os.environ.get("FOCAL_DATA_DIR") or os.environ.get("FACEFINDER_DATA_DIR") or str(_default_data_dir())
 ).expanduser().resolve()
 STATE_FILE = DATA_DIR / "state.json"
 PEOPLE_DIR = DATA_DIR / "people"
 CACHE_DIR = DATA_DIR / "cache"
+MODELS_DIR = Path(
+    os.environ.get("FOCAL_MODELS_DIR") or str(DATA_DIR / "models")
+).expanduser().resolve()
 INSIGHTFACE_ROOT = Path(
-    os.environ.get("FOCAL_INSIGHTFACE_DIR") or str(Path.home() / ".insightface")
+    os.environ.get("FOCAL_INSIGHTFACE_DIR") or str(MODELS_DIR / "insightface")
 ).expanduser().resolve()
 BUFFALO_DIR = INSIGHTFACE_ROOT / "models" / DEFAULT_MODEL_NAME
-MODELS_DIR = Path(
-    os.environ.get("FOCAL_MODELS_DIR") or str(Path.home() / ".cache" / "focal" / "models")
-).expanduser().resolve()
 
 
 def get_default_downloads_dir() -> Path:

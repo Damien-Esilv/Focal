@@ -13,6 +13,7 @@ import requests
 from fastapi import APIRouter, Body, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
+from core.config import IMAGE_EXTS
 from core.geo_exif import geocode_place
 from core.pipeline import pipeline
 from core.scraper import probe_gallery_url
@@ -31,6 +32,7 @@ from routes.shared import (
     EventUpdatePayload,
     FolderActionPayload,
     ProbePayload,
+    ProbeSourcePayload,
     RematchPayload,
 )
 
@@ -78,17 +80,10 @@ def api_clear_all_caches() -> dict[str, Any]:
     return {"cleared": True, "removed": removed, "events": list_events()}
 
 
-@router.post("/api/events/{event_id}/probe")
-def api_probe_event(event_id: str, payload: ProbePayload) -> dict[str, Any]:
-    ev = get_event(event_id)
-    if not ev:
-        raise HTTPException(status_code=404, detail="Événement introuvable.")
-    target_url = (payload.url if payload.url is not None else ev.get("source") or "").strip()
-    if not target_url:
-        return {"ok": True, "photo_count": 0, "quality_choices": [], "subgalleries": [], "needs_access_code": False}
-    code = payload.access_code if payload.access_code is not None else (ev.get("access_code") or None)
+def _run_url_probe(target_url: str, access_code: str | None = None) -> dict[str, Any]:
+    """Probe a remote gallery URL without mutating any event in storage."""
     try:
-        probe = probe_gallery_url(target_url, access_code=code or None)
+        probe = probe_gallery_url(target_url, access_code=access_code or None)
     except requests.Timeout as exc:
         return {
             "ok": False,
@@ -127,12 +122,85 @@ def api_probe_event(event_id: str, payload: ProbePayload) -> dict[str, Any]:
             "antibot_detected": False,
             "password_failed": False,
         }
-    detected_subs = probe.get("subgalleries") or []
-    sub_warning = (probe.get("subgallery_warning") or "").strip()
+
+    error_code: str | None = None
+    if probe.get("antibot_detected"):
+        error_code = "antibot"
+    elif probe.get("password_failed"):
+        error_code = "wrong_password"
+    elif probe.get("access_reason") == "cloud_auth_required":
+        error_code = "cloud_auth_required"
+    elif probe.get("access_reason") == "no_photos" and not probe.get("needs_access_code"):
+        error_code = "no_photos"
+
+    return {"ok": error_code is None, "error_code": error_code, **probe}
+
+
+def _probe_local_folder(raw_path: str) -> dict[str, Any]:
+    """Validate a local folder path (relative or absolute) and count supported photos."""
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return {"ok": False, "error_code": "empty_source", "photo_count": 0}
+    folder = Path(cleaned).expanduser()
+    if not folder.exists() or not folder.is_dir():
+        return {"ok": False, "error_code": "folder_not_found", "photo_count": 0}
+    resolved = folder.resolve()
+    photo_count = 0
+    for _root, _dirs, files in os.walk(resolved):
+        for fname in files:
+            if fname.startswith("."):
+                continue
+            if Path(fname).suffix.lower() in IMAGE_EXTS:
+                photo_count += 1
+    if photo_count == 0:
+        return {
+            "ok": False,
+            "error_code": "folder_empty",
+            "photo_count": 0,
+            "resolved_path": str(resolved),
+        }
+    suggested_title = resolved.name.replace("_", " ").replace("-", " ").strip()
+    return {
+        "ok": True,
+        "error_code": None,
+        "photo_count": photo_count,
+        "resolved_path": str(resolved),
+        "suggested_title": suggested_title,
+        "quality_choices": [],
+        "subgalleries": [],
+        "needs_access_code": False,
+    }
+
+
+@router.post("/api/probe-source")
+def api_probe_source(payload: ProbeSourcePayload) -> dict[str, Any]:
+    source = (payload.source or "").strip()
+    if not source:
+        return {"ok": False, "error_code": "empty_source", "photo_count": 0}
+    if (payload.source_type or "url").strip().lower() == "folder":
+        return _probe_local_folder(source)
+    return _run_url_probe(source, access_code=payload.access_code or None)
+
+
+@router.post("/api/events/{event_id}/probe")
+def api_probe_event(event_id: str, payload: ProbePayload) -> dict[str, Any]:
+    ev = get_event(event_id)
+    if not ev:
+        raise HTTPException(status_code=404, detail="Événement introuvable.")
+    target_url = (payload.url if payload.url is not None else ev.get("source") or "").strip()
+    if not target_url:
+        return {"ok": True, "photo_count": 0, "quality_choices": [], "subgalleries": [], "needs_access_code": False}
+    code = payload.access_code if payload.access_code is not None else (ev.get("access_code") or None)
+    result = _run_url_probe(target_url, access_code=code or None)
+    if result.get("error_code") in ("timeout", "http_error", "unreachable"):
+        return result
+
+    detected_subs = result.get("subgalleries") or []
+    sub_warning = (result.get("subgallery_warning") or "").strip()
     prev_sub_urls = {sg.get("url") for sg in (ev.get("subgalleries") or []) if isinstance(sg, dict) and sg.get("url")}
     new_sub_urls = [sg["url"] for sg in detected_subs if sg.get("url")]
     update_payload: dict[str, Any] = {
-        "quality_choices": probe["quality_choices"],
+        "quality_choices": result.get("quality_choices") or [],
         "subgalleries": detected_subs,
         "probe_warning": sub_warning,
     }
@@ -140,17 +208,13 @@ def api_probe_event(event_id: str, payload: ProbePayload) -> dict[str, Any]:
         update_payload["selected_subgalleries"] = new_sub_urls
     if payload.access_code is not None:
         update_payload["access_code"] = payload.access_code
+    suggested = (result.get("suggested_title") or "").strip()
+    cur_name = (ev.get("name") or "").strip().lower()
+    if suggested and cur_name in ("", "nouvel événement", "new event", "your project", "mon projet"):
+        update_payload["name"] = suggested
     updated = update_event(event_id, update_payload)
 
-    error_code: str | None = None
-    if probe.get("antibot_detected"):
-        error_code = "antibot"
-    elif probe.get("password_failed"):
-        error_code = "wrong_password"
-    elif probe.get("access_reason") == "no_photos" and not probe.get("needs_access_code"):
-        error_code = "no_photos"
-
-    return {"ok": error_code is None, "error_code": error_code, **probe, "event": updated}
+    return {**result, "event": updated}
 
 
 @router.get("/api/geocode")

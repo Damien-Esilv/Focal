@@ -9,16 +9,7 @@
   const PHASE_ORDER = ["scrape", "download", "index", "match", "export", "done"];
 
   function updateRunSummary() {
-    const ev = activeEvent();
-    const selIds = ev && Array.isArray(ev.selected_person_ids)
-      ? ev.selected_person_ids
-      : state.people.map((p) => p.id);
-    const selectedPeople = state.people.filter((p) => selIds.includes(p.id));
-    const readyPeople = selectedPeople.filter((p) => (p.photos || []).some((ph) => ph.valid));
-    const names = selectedPeople.map((p) => p.name).join(", ");
-    $("run-selection-summary").textContent = selectedPeople.length
-      ? t("run_summary_selected", { count: selectedPeople.length, names, ready: readyPeople.length })
-      : t("run_summary_none");
+    // Selection summary banner removed from Step 1 hero for a cleaner home view.
   }
 
   function updatePresetPills(val) {
@@ -341,34 +332,6 @@
       tabsEl.appendChild(btn);
     }
 
-    const coWrap = $("results-cooccur-wrap");
-    coWrap.innerHTML = "";
-    if (peopleEntries.length >= 2) {
-      coWrap.classList.remove("hidden");
-      const coLbl = document.createElement("span");
-      coLbl.className = "results-control-label";
-      coLbl.textContent = t("label_filter_cooccur");
-      coWrap.appendChild(coLbl);
-      for (const entry of peopleEntries) {
-        const isOn = state.resultsCooccurIds.includes(entry.person_id);
-        const pill = document.createElement("button");
-        pill.type = "button";
-        pill.className = "cooccur-pill" + (isOn ? " active" : "");
-        pill.textContent = entry.person_name;
-        pill.addEventListener("click", () => {
-          if (state.resultsCooccurIds.includes(entry.person_id)) {
-            state.resultsCooccurIds = state.resultsCooccurIds.filter((id) => id !== entry.person_id);
-          } else {
-            state.resultsCooccurIds = [...state.resultsCooccurIds, entry.person_id];
-          }
-          renderResults();
-        });
-        coWrap.appendChild(pill);
-      }
-    } else {
-      coWrap.classList.add("hidden");
-    }
-
     $("results-sort").value = state.resultsSort || "score_desc";
 
     const isAllMode = state.activeResultsPersonId === ALL_RESULTS_ID;
@@ -389,6 +352,51 @@
           }
           return { ...m, people_ids: ids, people_names: names.length > 1 ? names : [] };
         });
+
+    // Only show "With" badges for people actually found in the current view
+    // (excludes 0-match profiles and excludes the currently selected person tab).
+    const presentIds = new Set();
+    for (const item of rawList) {
+      for (const pid of item.people_ids || []) {
+        if (isAllMode || pid !== state.activeResultsPersonId) {
+          presentIds.add(pid);
+        }
+      }
+    }
+    const cooccurEntries = peopleEntries.filter(
+      (entry) => presentIds.has(entry.person_id) && (entry.matches || []).length > 0
+    );
+    const visibleCooccurIds = new Set(cooccurEntries.map((e) => e.person_id));
+    state.resultsCooccurIds = (state.resultsCooccurIds || []).filter((id) => visibleCooccurIds.has(id));
+
+    const coWrap = $("results-cooccur-wrap");
+    coWrap.innerHTML = "";
+    const showCooccur = isAllMode ? cooccurEntries.length >= 2 : cooccurEntries.length >= 1;
+    if (showCooccur) {
+      coWrap.classList.remove("hidden");
+      const coLbl = document.createElement("span");
+      coLbl.className = "results-control-label";
+      coLbl.textContent = t("label_filter_cooccur");
+      coWrap.appendChild(coLbl);
+      for (const entry of cooccurEntries) {
+        const isOn = state.resultsCooccurIds.includes(entry.person_id);
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "cooccur-pill" + (isOn ? " active" : "");
+        pill.textContent = entry.person_name;
+        pill.addEventListener("click", () => {
+          if (state.resultsCooccurIds.includes(entry.person_id)) {
+            state.resultsCooccurIds = state.resultsCooccurIds.filter((id) => id !== entry.person_id);
+          } else {
+            state.resultsCooccurIds = [...state.resultsCooccurIds, entry.person_id];
+          }
+          renderResults();
+        });
+        coWrap.appendChild(pill);
+      }
+    } else {
+      coWrap.classList.add("hidden");
+    }
 
     const matches = sortAndFilterMatches(rawList);
     const folderLabel = isAllMode ? res.event_folder : (activeEntry ? activeEntry.folder_path : res.event_folder);
@@ -547,6 +555,30 @@
   async function startJob(mode, forceReindex = false) {
     let ev = activeEvent();
     if (!ev) ev = await FA.ensureActiveEvent();
+
+    // Warn before launching analysis if any selected person has 0 validated faces
+    // (e.g. only unconfirmed group photos) so the user knows they will be skipped.
+    const selIds = new Set(
+      Array.isArray(ev.selected_person_ids)
+        ? ev.selected_person_ids
+        : state.people.map((p) => p.id)
+    );
+    const unreadySelected = state.people.filter((p) => {
+      if (!selIds.has(p.id)) return false;
+      const photos = p.photos || [];
+      const validCount = photos.filter((ph) => ph.valid).length;
+      return validCount === 0;
+    });
+    if (unreadySelected.length > 0) {
+      const names = unreadySelected.map((p) => p.name).join(", ");
+      const proceed = await FA.confirmDialog(t("confirm_unvalidated_people", { names }));
+      if (!proceed) {
+        goToStep(2);
+        showToast(t("toast_select_face_first", { names }), true);
+        return;
+      }
+    }
+
     await FA.saveActiveEvent(true);
     try {
       const endpoint = mode === "rematch" ? `/api/events/${ev.id}/rematch` : `/api/events/${ev.id}/run`;
@@ -613,7 +645,7 @@
     $("btn-clear-cache").addEventListener("click", async () => {
       const ev = activeEvent();
       if (!ev) return;
-      if (!confirm(t("confirm_clear_cache"))) return;
+      if (!(await FA.confirmDialog(t("confirm_clear_cache")))) return;
       await api(`/api/events/${ev.id}/cache`, { method: "DELETE" });
       await FA.refreshAll();
       showToast(t("toast_cache_cleared"));

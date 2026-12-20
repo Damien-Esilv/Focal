@@ -283,7 +283,15 @@ def test_dom_ids_overnight_date_and_default_selection_wiring():
     assert "model-card" not in html
     assert "settings-modal-header" in html and "settings-modal-body" in html
     assert "syncScrollLock" in all_js and "modal-scroll-locked" in components_css
-    assert "justify-content: space-between" in layout_css.split(".results-toolbar {", 1)[1].split("}", 1)[0]
+    assert "justify-content: flex-start" in layout_css.split(".results-toolbar {", 1)[1].split("}", 1)[0]
+    js_code_only = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((STATIC_DIR / "js").rglob("*.js"))
+        if p.name != "i18n.js"
+    )
+    assert not re.search(r"\b(?:window\.)?(?:confirm|alert|prompt)\(", js_code_only), (
+        "Blocking native browser dialogs (confirm/alert/prompt) are forbidden; use FA.confirmDialog / FA.promptDialog"
+    )
     assert "overflow-y: auto" in layout_css.split(".ref-thumbs {", 1)[1].split("}", 1)[0]
     assert "margin-top: auto" in layout_css.split(".person-card-foot {", 1)[1].split("}", 1)[0]
     assert len(app_js.splitlines()) < 300
@@ -322,7 +330,7 @@ def test_privacy_guard_no_personal_data_or_tracked_data_files():
 
     text_suffixes = {".py", ".js", ".css", ".html", ".md", ".sh", ".bat", ".vbs", ".ps1", ".yml", ".txt"}
     for f in PROJECT_ROOT.rglob("*"):
-        if any(part in {"data", ".venv", ".git", "__pycache__", ".pytest_cache"} for part in f.parts):
+        if any(part in {"data", ".venv", ".python", ".git", "__pycache__", ".pytest_cache", "target", "node_modules", "build", "resources"} for part in f.parts):
             continue
         if not f.is_file() or f.suffix.lower() not in text_suffixes:
             continue

@@ -12,6 +12,11 @@ import requests
 from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 
+from core.cloud_sources import (
+    DROPBOX_ZIP_SCHEME_PREFIX,
+    download_dropbox_zip_images,
+    resolve_cloud_source,
+)
 from core.config import IMAGE_EXTS
 
 USER_AGENT = (
@@ -746,7 +751,36 @@ def _fetch_with_optional_unlock(
     return session, resp, info
 
 
+def _extract_suggested_title(html: str) -> str | None:
+    """Extract a clean human-readable event title from og:title, h1, or <title>."""
+    if not html:
+        return None
+    soup = BeautifulSoup(html, "html.parser")
+    raw = ""
+    og = soup.select_one('meta[property="og:title"][content]')
+    if og and og.get("content"):
+        raw = str(og["content"]).strip()
+    if not raw:
+        h1 = soup.select_one("h1")
+        if h1:
+            raw = h1.get_text(" ", strip=True)
+    if not raw and soup.title:
+        raw = soup.title.get_text(" ", strip=True)
+    if not raw:
+        return None
+    # Strip trailing site suffix like " - Site Name" or " | Site Name"
+    cleaned = re.split(r"\s+(?:\||—|–|-)\s+", raw, maxsplit=1)[0].strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) < 2 or cleaned.lower() in ("home", "accueil", "gallery", "galerie", "photos", "index"):
+        return None
+    return cleaned[:80]
+
+
 def probe_gallery_url(page_url: str, access_code: str | None = None, timeout: int = 12) -> dict[str, Any]:
+    cloud = resolve_cloud_source(page_url, timeout=timeout)
+    if cloud is not None:
+        _, cloud_probe = cloud
+        return cloud_probe
     session, resp, info = _fetch_with_optional_unlock(page_url, access_code=access_code, timeout=timeout)
     session.close()
     return {
@@ -762,6 +796,7 @@ def probe_gallery_url(page_url: str, access_code: str | None = None, timeout: in
         "antibot_detected": info["antibot_detected"],
         "antibot_provider": info["antibot_provider"],
         "password_failed": info["password_failed"],
+        "suggested_title": _extract_suggested_title(resp.text),
     }
 
 
@@ -835,6 +870,20 @@ def extract_image_urls_with_session(
     max_pages: int = 8,
     subgalleries: list[str] | None = None,
 ) -> tuple[list[str], requests.Session]:
+    cloud_session = requests.Session()
+    cloud_session.headers.update({"User-Agent": USER_AGENT})
+    cloud = resolve_cloud_source(page_url, session=cloud_session, timeout=timeout, subgalleries=subgalleries)
+    if cloud is not None:
+        cloud_urls, cloud_probe = cloud
+        # If a cloud folder only contains subfolders and no explicit subset was selected, scan those subfolders
+        if not cloud_urls and not subgalleries and cloud_probe.get("subgalleries"):
+            sub_urls = [sg["url"] for sg in cloud_probe["subgalleries"] if sg.get("url")]
+            cloud2 = resolve_cloud_source(page_url, session=cloud_session, timeout=timeout, subgalleries=sub_urls)
+            if cloud2 is not None:
+                cloud_urls = cloud2[0]
+        return cloud_urls, cloud_session
+    cloud_session.close()
+
     session, resp, _ = _fetch_with_optional_unlock(page_url, access_code=access_code, timeout=timeout)
     if resp.status_code >= 400:
         resp.raise_for_status()
@@ -920,7 +969,10 @@ def collect_local_images(folder_path: str) -> list[Path]:
 
 def _safe_filename_from_url(url: str, used_names: dict[str, str]) -> str:
     parsed = urlparse(url)
-    raw_name = unquote(Path(parsed.path).name) or "photo.jpg"
+    hint_name = ""
+    if parsed.fragment and "focal_name=" in parsed.fragment:
+        hint_name = unquote(parsed.fragment.split("focal_name=", 1)[1].split("&", 1)[0])
+    raw_name = hint_name or unquote(Path(parsed.path).name) or "photo.jpg"
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._")
     if not cleaned:
         cleaned = "photo.jpg"
@@ -937,6 +989,102 @@ def _safe_filename_from_url(url: str, used_names: dict[str, str]) -> str:
     return cleaned
 
 
+_WP_SCALED_RE = re.compile(r"-scaled(?=\.(?:jpe?g|png|webp)$)", re.I)
+_WP_DIM_SUFFIX_RE = re.compile(r"-\d{2,4}x\d{2,4}(?=\.(?:jpe?g|png|webp)$)", re.I)
+_SHOPIFY_SIZE_RE = re.compile(r"_(?:\d+x\d*|small|medium|large|grande|master)(?=\.(?:jpe?g|png|webp)$)", re.I)
+_CLOUDINARY_TRANSFORM_RE = re.compile(
+    r"(/image/upload/)(?:[a-z]{1,3}_[^/]+(?:,[a-z]{1,3}_[^/]+)*/)+(v\d+/)?",
+    re.I,
+)
+_GDRIVE_LH3_ID_RE = re.compile(r"^https://lh3\.googleusercontent\.com/d/([A-Za-z0-9_-]{10,})(?:=.*)?$")
+_GPHOTOS_SUFFIX_RE = re.compile(r"(https://lh3\.googleusercontent\.com/(?:pw/|p/)?[A-Za-z0-9_-]{20,})(?:=[^/?#]+)?$")
+_STRIP_CDN_PARAMS = {"w", "h", "width", "height", "resize", "fit", "quality", "q", "strip", "auto", "dpr", "crop"}
+
+
+def get_original_url_candidates(url: str) -> list[str]:
+    """
+    Return ordered download URL candidates [best_original_with_exif, ..., original_url]
+    for WordPress (-scaled, Jetpack/Photon), Google Drive/Photos, Squarespace, Shopify,
+    Cloudinary, and Imgix so Focal always fetches true full resolution + original EXIF
+    when available, while falling back cleanly to the scraped URL on 404/403.
+    """
+    clean_url = url.split("#", 1)[0]
+    candidates: list[str] = []
+
+    def _add(cand: str | None) -> None:
+        if cand and cand != clean_url and cand not in candidates:
+            candidates.append(cand)
+
+    parsed = _safe_urlparse(clean_url)
+    if parsed is not None:
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+
+        # 1. WordPress -scaled.jpg -> unscaled original (keeps full 6K resolution & camera EXIF!)
+        if _WP_SCALED_RE.search(path):
+            unscaled_path = _WP_SCALED_RE.sub("", path)
+            _add(urlunparse((parsed.scheme, parsed.netloc, unscaled_path, parsed.params, parsed.query, "")))
+
+        # 2. WordPress -WxH.jpg thumbnail -> unscaled original
+        if _WP_DIM_SUFFIX_RE.search(path) and "wp-content" in path.lower():
+            orig_path = _WP_DIM_SUFFIX_RE.sub("", path)
+            _add(urlunparse((parsed.scheme, parsed.netloc, orig_path, parsed.params, parsed.query, "")))
+
+        # 3. WordPress Jetpack / Photon CDN (i0..i3.wp.com) or Imgix -> strip resize/strip query params
+        if re.match(r"^i[0-3]\.wp\.com$", host) or host.endswith(".imgix.net"):
+            if parsed.query:
+                qs = parse_qs(parsed.query, keep_blank_values=True)
+                kept = {k: v for k, v in qs.items() if k.lower() not in _STRIP_CDN_PARAMS}
+                new_q = urlencode(kept, doseq=True)
+                _add(urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, new_q, "")))
+
+        # 4. Squarespace CDN -> ?format=original
+        if "squarespace-cdn.com" in host:
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            if qs.get("format") != ["original"]:
+                qs["format"] = ["original"]
+                _add(urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, urlencode(qs, doseq=True), "")))
+
+        # 5. Shopify CDN -> remove _800x / _large suffix
+        if "cdn.shopify.com" in host and _SHOPIFY_SIZE_RE.search(path):
+            orig_path = _SHOPIFY_SIZE_RE.sub("", path)
+            _add(urlunparse((parsed.scheme, parsed.netloc, orig_path, parsed.params, parsed.query, "")))
+
+        # 6. Cloudinary -> remove transformation segments (w_, q_, f_, c_)
+        if "res.cloudinary.com" in host and _CLOUDINARY_TRANSFORM_RE.search(path):
+            orig_path = _CLOUDINARY_TRANSFORM_RE.sub(lambda m: f"{m.group(1)}{m.group(2) or ''}", path, count=1)
+            _add(urlunparse((parsed.scheme, parsed.netloc, orig_path, parsed.params, parsed.query, "")))
+
+        # 7. Google Drive direct download (preserves 100% original EXIF) -> fallback lh3 =s0
+        gd_m = _GDRIVE_LH3_ID_RE.match(clean_url)
+        if gd_m:
+            fid = gd_m.group(1)
+            _add(f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t")
+            _add(f"https://drive.google.com/uc?export=download&id={fid}")
+        elif host == "drive.usercontent.google.com" and "id=" in (parsed.query or ""):
+            fid_list = parse_qs(parsed.query).get("id") or []
+            if fid_list:
+                # Fallback to lh3 full-res if direct download hits quota/interstitial
+                candidates.append(clean_url)
+                _add(f"https://lh3.googleusercontent.com/d/{fid_list[0]}=s0")
+                return candidates
+
+        # 8. Google Photos -> prefer =d (original download with EXIF) then =s0
+        gp_m = _GPHOTOS_SUFFIX_RE.match(clean_url)
+        if gp_m and not gd_m:
+            base_gp = gp_m.group(1)
+            _add(f"{base_gp}=d")
+            _add(f"{base_gp}=s0")
+
+    candidates.append(clean_url)
+    return candidates
+
+
+def _looks_like_html_payload(chunk: bytes) -> bool:
+    head = chunk.lstrip()[:64].lower()
+    return head.startswith((b"<!doctype", b"<html", b"<head", b"<body", b"<script", b"<?xml"))
+
+
 def download_images(
     urls: list[str],
     dest_dir: Path,
@@ -946,9 +1094,19 @@ def download_images(
     session: requests.Session | None = None,
 ) -> list[Path]:
     dest_dir.mkdir(parents=True, exist_ok=True)
+    if len(urls) == 1 and urls[0].startswith(DROPBOX_ZIP_SCHEME_PREFIX):
+        zip_url = urls[0][len(DROPBOX_ZIP_SCHEME_PREFIX):]
+        return download_dropbox_zip_images(
+            zip_url,
+            dest_dir,
+            session=session,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+
     used_names: dict[str, str] = {}
     targets: list[tuple[str, Path]] = [
-        (url, dest_dir / _safe_filename_from_url(url, used_names)) for url in urls
+        (url.split("#", 1)[0], dest_dir / _safe_filename_from_url(url, used_names)) for url in urls
     ]
     total = len(targets)
     if total == 0:
@@ -970,26 +1128,44 @@ def download_images(
         if path.exists() and path.stat().st_size > 1024:
             return path
         tmp_path = path.with_suffix(path.suffix + ".part")
-        for attempt in range(2):
-            if cancel_event and cancel_event.is_set():
-                return None
-            try:
-                with dl_session.get(url, timeout=30, stream=True) as r:
-                    r.raise_for_status()
-                    with tmp_path.open("wb") as f:
-                        for chunk in r.iter_content(chunk_size=65536):
-                            if cancel_event and cancel_event.is_set():
-                                tmp_path.unlink(missing_ok=True)
-                                return None
-                            if chunk:
-                                f.write(chunk)
-                if tmp_path.exists() and tmp_path.stat().st_size > 0:
-                    tmp_path.replace(path)
-                    return path
-            except Exception:
-                tmp_path.unlink(missing_ok=True)
-                if attempt == 1:
+        candidates = get_original_url_candidates(url)
+        for cand_url in candidates:
+            max_tries = 2 if cand_url == candidates[-1] else 1
+            for attempt in range(max_tries):
+                if cancel_event and cancel_event.is_set():
                     return None
+                try:
+                    with dl_session.get(cand_url, timeout=30, stream=True, allow_redirects=True) as r:
+                        if r.status_code >= 400:
+                            break
+                        ctype = (r.headers.get("Content-Type") or "").lower()
+                        if "text/html" in ctype or "application/xhtml" in ctype:
+                            break
+                        first_chunk = True
+                        invalid_html = False
+                        with tmp_path.open("wb") as f:
+                            for chunk in r.iter_content(chunk_size=65536):
+                                if cancel_event and cancel_event.is_set():
+                                    tmp_path.unlink(missing_ok=True)
+                                    return None
+                                if not chunk:
+                                    continue
+                                if first_chunk:
+                                    first_chunk = False
+                                    if _looks_like_html_payload(chunk):
+                                        invalid_html = True
+                                        break
+                                f.write(chunk)
+                        if invalid_html:
+                            tmp_path.unlink(missing_ok=True)
+                            break
+                    if tmp_path.exists() and tmp_path.stat().st_size > 0:
+                        tmp_path.replace(path)
+                        return path
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    if attempt + 1 >= max_tries:
+                        break
         return None
 
     try:

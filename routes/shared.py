@@ -78,6 +78,12 @@ class ProbePayload(BaseModel):
     access_code: str | None = None
 
 
+class ProbeSourcePayload(BaseModel):
+    source_type: str = "url"
+    source: str = ""
+    access_code: str | None = None
+
+
 class RematchPayload(BaseModel):
     force_reindex: bool = False
 

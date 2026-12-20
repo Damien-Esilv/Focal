@@ -153,7 +153,7 @@ def get_provider_options(provider_name: str, cache_root: Path | None = None) -> 
     """Return provider-specific ONNX Runtime options including persistent compilation caches."""
     base_cache = cache_root or (CACHE_DIR / "_ort_cache")
     if provider_name == "CoreMLExecutionProvider":
-        coreml_cache = Path.home() / ".insightface" / "cache" / "coreml" / "focal_v1"
+        coreml_cache = base_cache / "coreml" / "focal_v1"
         coreml_cache.mkdir(parents=True, exist_ok=True)
         return {
             "MLComputeUnits": "ALL",

@@ -4,6 +4,7 @@ from __future__ import annotations
 import queue
 import shutil
 import threading
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -374,33 +375,66 @@ class ModelDownloadManager:
             tmp_file = target.with_suffix(target.suffix + ".tmp")
 
         task.update_item(model_id, status="downloading", percent=0.0, downloaded_mb=0.0)
+        max_attempts = 5
         try:
-            with requests.get(url, stream=True, timeout=30, allow_redirects=True) as resp:
-                resp.raise_for_status()
-                cl = int(resp.headers.get("Content-Length") or 0)
-                total_mb = round(cl / (1024 * 1024), 1) if cl > 0 else float(spec["estimated_mb"])
-                downloaded = 0
-                last_emit_bytes = 0
+            for attempt in range(1, max_attempts + 1):
+                if task.cancel_event.is_set():
+                    raise InterruptedError("Téléchargement annulé.")
+                existing = tmp_file.stat().st_size if tmp_file.exists() else 0
+                req_headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
+                try:
+                    with requests.get(
+                        url,
+                        headers=req_headers,
+                        stream=True,
+                        timeout=(20, 60),
+                        allow_redirects=True,
+                    ) as resp:
+                        status_code = getattr(resp, "status_code", 200)
+                        if status_code == 416 and existing > 0:
+                            # Already fully downloaded in .tmp
+                            break
+                        resp.raise_for_status()
+                        resuming = status_code == 206 and existing > 0
+                        if not resuming:
+                            existing = 0
+                        cl = int(resp.headers.get("Content-Length") or 0)
+                        total_bytes = existing + cl if cl > 0 else 0
+                        total_mb = round(total_bytes / (1024 * 1024), 1) if total_bytes > 0 else float(spec["estimated_mb"])
+                        downloaded = existing
+                        last_emit_bytes = downloaded
 
-                with tmp_file.open("wb") as f:
-                    for chunk in resp.iter_content(chunk_size=131072):
-                        if task.cancel_event.is_set():
-                            raise InterruptedError("Téléchargement annulé.")
-                        if not chunk:
-                            continue
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if downloaded - last_emit_bytes >= 524288 or (cl > 0 and downloaded >= cl):
-                            last_emit_bytes = downloaded
-                            dl_mb = round(downloaded / (1024 * 1024), 1)
-                            pct = round(min(99.5, (dl_mb / max(total_mb, 0.1)) * 100.0), 1)
-                            task.update_item(
-                                model_id,
-                                status="downloading",
-                                percent=pct,
-                                downloaded_mb=dl_mb,
-                                total_mb=total_mb,
-                            )
+                        mode = "ab" if resuming else "wb"
+                        with tmp_file.open(mode) as f:
+                            for chunk in resp.iter_content(chunk_size=131072):
+                                if task.cancel_event.is_set():
+                                    raise InterruptedError("Téléchargement annulé.")
+                                if not chunk:
+                                    continue
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                if downloaded - last_emit_bytes >= 524288 or (total_bytes > 0 and downloaded >= total_bytes):
+                                    last_emit_bytes = downloaded
+                                    dl_mb = round(downloaded / (1024 * 1024), 1)
+                                    pct = round(min(99.5, (dl_mb / max(total_mb, 0.1)) * 100.0), 1)
+                                    task.update_item(
+                                        model_id,
+                                        status="downloading",
+                                        percent=pct,
+                                        downloaded_mb=dl_mb,
+                                        total_mb=total_mb,
+                                    )
+                    break
+                except requests.exceptions.SSLError as exc:
+                    raise RuntimeError(
+                        "Erreur SSL/TLS pendant le téléchargement du modèle "
+                        "(vérifiez la date système, le pare-feu/proxy ou la révocation de certificat Windows) : "
+                        f"{exc}"
+                    ) from exc
+                except (requests.RequestException, OSError):
+                    if attempt >= max_attempts:
+                        raise
+                    time.sleep(min(2.0 * attempt, 6.0))
 
             if spec["archive_type"] == "zip":
                 wanted = set(spec.get("extract_members") or [])
@@ -524,7 +558,7 @@ class ModelDownloadManager:
 
         # Also clean corresponding CoreML/ORT compiled caches if applicable
         if model_id == HUMAN_MODEL_ID:
-            coreml_human = Path.home() / ".insightface" / "cache" / "coreml"
+            coreml_human = cfg.CACHE_DIR / "_ort_cache" / "coreml"
             if coreml_human.exists():
                 shutil.rmtree(coreml_human, ignore_errors=True)
         elif model_id in (PET_DETECTOR_ID, PET_REID_BASE_ID, PET_REID_SMALL_ID):

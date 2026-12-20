@@ -23,8 +23,9 @@
    - Optional blur (Laplacian variance `< 38.0`) & burst near-duplicate (64-bit dHash Hamming `<= 5`) filters compute metrics once per unique file in parallel using reduced grayscale decode (`IMREAD_REDUCED_GRAYSCALE_2`).
    - `prepare_metadata_plan()` parses `piexif.load(src)` **once per unique matched file**, computes optional GPS EXIF (`hybrid` or `overwrite`) and multi-day/overnight DateTime EXIF, and caches serialized `exif_bytes`.
    - `export_matches()` writes `<output_dir>/<event_name>/<person_name>/<file>` in parallel (`ThreadPoolExecutor`), reuses `face_bboxes_norm` directly without re-opening exported images, and prunes stale Focal-exported files.
-5. **Local Server & UI (`app.py`, `static/`)**:
-   - FastAPI + SSE job stream (`/api/jobs/{id}/stream`) + heartbeat auto-shutdown watchdog (`_HEARTBEAT_TTL_SEC = 15s`, `_SHUTDOWN_GRACE_SEC = 6s`).
+5. **Local Server & UI (`app.py`, `static/`, `src-tauri/`)**:
+   - FastAPI + SSE job stream (`/api/jobs/{id}/stream`) + SSE session keep-alive (`/api/session/stream`) + heartbeat auto-shutdown watchdog (`_HEARTBEAT_TTL_SEC = 1800s`, `_SHUTDOWN_GRACE_SEC = 8s`).
+   - Cloud Drive resolvers (`core/cloud_sources.py`: Google Drive, iCloud Shared Albums, OneDrive, Dropbox, Google Photos), GitHub Releases update notifier (`core/updater.py`), centralized crash logging (`core/logging_utils.py`), and Tauri v2 desktop wrapper (`src-tauri/`).
    - Preview endpoints (`/api/events/{id}/preview/...`, `/api/people/{id}/photos/...`, `/face-crop`) use `Image.draft()` + a 128-entry in-memory LRU cache + `Cache-Control: private, max-age=300`.
 
 ## 2. Cross-Platform Hardware Matrix (`core/hardware.py` & `scripts/setup_runtime.py`)

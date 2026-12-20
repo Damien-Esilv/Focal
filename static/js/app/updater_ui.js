@@ -7,6 +7,11 @@
 
   const DISMISS_STORAGE_KEY = "focal_dismissed_update_version";
   let copyResetTimer = null;
+  let tauriInstalling = false;
+
+  function isTauriApp() {
+    return Boolean(window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === "function");
+  }
 
   function getDismissedVersion() {
     try {
@@ -57,15 +62,29 @@
       return;
     }
 
+    const pillLabelEl = $("update-pill-label");
     const versionEl = $("update-widget-version");
+    const popVersionsEl = $("update-popover-versions");
     const descEl = $("update-widget-desc");
     const notesEl = $("update-widget-notes");
     const cmdEl = $("update-command-text");
     const hintEl = $("update-cmd-hint");
     const linkEl = $("update-release-link");
+    const tauriBlock = $("update-tauri-block");
+    const cmdBlock = $("update-cmd-block");
 
+    const inDesktopApp = isTauriApp();
+    if (tauriBlock) tauriBlock.classList.toggle("hidden", !inDesktopApp);
+    if (cmdBlock) cmdBlock.classList.toggle("hidden", inDesktopApp);
+
+    if (pillLabelEl) {
+      pillLabelEl.textContent = inDesktopApp ? t("btn_install_restart") : t("update_badge_title");
+    }
     if (versionEl) {
-      versionEl.textContent = `v${info.current_version} → v${info.latest_version}`;
+      versionEl.textContent = `v${info.latest_version}`;
+    }
+    if (popVersionsEl) {
+      popVersionsEl.textContent = `v${info.current_version} → v${info.latest_version}`;
     }
     if (descEl) {
       descEl.textContent = t("update_desc_versions", {
@@ -175,30 +194,73 @@
     }
   }
 
+  async function installTauriUpdate() {
+    if (!isTauriApp() || tauriInstalling) return;
+    tauriInstalling = true;
+    const btn = $("btn-install-update");
+    const labelEl = $("btn-install-update-label");
+    const progWrap = $("update-tauri-progress");
+    const progFill = $("update-tauri-progress-fill");
+    if (btn) btn.disabled = true;
+    if (progWrap) progWrap.classList.remove("hidden");
+    if (progFill) progFill.style.width = "0%";
+    if (labelEl) labelEl.textContent = t("update_installing", { pct: 0 });
+
+    let unlisten = null;
+    try {
+      if (window.__TAURI__.event && typeof window.__TAURI__.event.listen === "function") {
+        unlisten = await window.__TAURI__.event.listen("focal-update-progress", (ev) => {
+          const pct = Math.max(0, Math.min(100, Math.round((ev && ev.payload && ev.payload.percent) || 0)));
+          if (progFill) progFill.style.width = `${pct}%`;
+          if (labelEl) {
+            labelEl.textContent = pct >= 100 ? t("update_restarting") : t("update_installing", { pct });
+          }
+        });
+      }
+      await window.__TAURI__.core.invoke("install_app_update");
+    } catch (err) {
+      showToast(t("update_install_failed", { detail: (err && err.message) || String(err) }), true);
+      if (btn) btn.disabled = false;
+      if (labelEl) labelEl.textContent = t("btn_install_restart");
+      tauriInstalling = false;
+    } finally {
+      if (typeof unlisten === "function") {
+        try {
+          unlisten();
+        } catch {}
+      }
+    }
+  }
+
   function bindUpdaterHandlers() {
     const toggleBtn = $("btn-update-toggle");
     const dismissBtn = $("btn-update-dismiss");
     const copyBtn = $("btn-copy-update-cmd");
     const checkBtn = $("btn-check-updates");
+    const installBtn = $("btn-install-update");
 
     if (toggleBtn) {
       toggleBtn.addEventListener("click", () => setUpdateExpanded(!state.updateExpanded));
     }
     if (dismissBtn) {
       dismissBtn.addEventListener("click", () => {
-        if (state.updateInfo && state.updateInfo.latest_version) {
-          setDismissedVersion(state.updateInfo.latest_version);
-        }
-        const widget = $("update-widget");
-        if (widget) widget.classList.add("hidden");
+        setUpdateExpanded(false);
       });
     }
     if (copyBtn) {
       copyBtn.addEventListener("click", copyUpdateCommand);
     }
+    if (installBtn) {
+      installBtn.addEventListener("click", installTauriUpdate);
+    }
     if (checkBtn) {
       checkBtn.addEventListener("click", () => checkForUpdates({ manual: true }));
     }
+    document.addEventListener("click", (e) => {
+      if (state.updateExpanded && !e.target.closest("#update-widget")) {
+        setUpdateExpanded(false);
+      }
+    });
   }
 
   FA.bindUpdaterHandlers = bindUpdaterHandlers;

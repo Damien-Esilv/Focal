@@ -432,9 +432,11 @@
 /* Probe Live Status & Sub-galleries Checklist (matched to .frosted-pill translucent glass) */
 .probe-status-box {
   position: relative;
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: center;
   gap: 0.55rem;
+  width: fit-content;
   margin: 0.65rem auto 0;
   padding: 0.52rem 1.05rem;
   border-radius: var(--radius-pill);
@@ -447,7 +449,7 @@
   font-size: 0.84rem;
   font-weight: 500;
   max-width: 100%;
-  text-align: left;
+  text-align: center;
   line-height: 1.35;
 }
 .probe-status-box.is-error {
@@ -606,11 +608,11 @@
 .results-controls {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 0.65rem 1.05rem;
   flex-wrap: wrap;
-  flex: 0 1 auto;
-  margin-left: auto;
+  width: 100%;
+  margin-left: 0;
 }
 .results-sort-wrap {
   display: inline-flex;
@@ -638,7 +640,9 @@
   align-items: center;
   gap: 0.4rem;
   flex-wrap: wrap;
-  justify-content: flex-end;
+  justify-content: flex-start;
+  padding-left: 0.85rem;
+  border-left: 1px solid var(--border-light);
 }
 .cooccur-pill {
   border: 1px solid rgba(11, 44, 82, 0.16);
@@ -668,7 +672,7 @@
 }
 @media (max-width: 760px) {
   .results-controls { margin-left: 0; justify-content: flex-start; }
-  .results-cooccur-wrap { justify-content: flex-start; }
+  .results-cooccur-wrap { justify-content: flex-start; padding-left: 0; border-left: none; }
 }
 
 /* Info Tooltips & Tags Dropdown */
@@ -680,6 +684,8 @@
 .action-with-tip .btn-outline-navy {
   height: 40px;
   padding: 0 1.05rem;
+  margin: 0;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -758,7 +764,8 @@
 
 .tags-dropdown-wrap {
   position: relative;
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
 }
 .tags-dropdown-menu {
   position: absolute;

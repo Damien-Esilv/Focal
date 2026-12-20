@@ -744,3 +744,193 @@ def test_github_release_update_checker_and_endpoint(tmp_path: Path, monkeypatch)
     assert r5["available"] is False
     assert r5["reason"] == "offline"
 
+
+def test_windows_resilience_headless_logging_and_launchers(tmp_path: Path, monkeypatch):
+    import sys
+
+    import core.logging_utils as log_utils
+
+    # Simulate Windows pythonw.exe where sys.stdout and sys.stderr are None
+    log_file = tmp_path / "server.log"
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setattr(log_utils, "_LOG_STREAM", None)
+    try:
+        out = log_utils.ensure_stdio_streams(log_file)
+        assert out == log_file
+        assert sys.stdout is not None and sys.stderr is not None
+        assert sys.stderr.isatty() is False
+        sys.stderr.write("pythonw headless test ok\n")
+        sys.stderr.flush()
+    finally:
+        if log_utils._LOG_STREAM is not None:
+            log_utils._LOG_STREAM.close()
+            log_utils._LOG_STREAM = None
+
+    assert "pythonw headless test ok" in log_file.read_text(encoding="utf-8")
+
+    # Verify Windows launchers & scripts exist and avoid known batch bugs
+    project_root = Path(__file__).resolve().parent.parent
+    assert (project_root / "scripts" / "run_server.py").exists()
+    assert (project_root / "scripts" / "ensure_python.ps1").exists()
+
+    launch_bat = (project_root / "Launch Focal.bat").read_text(encoding="utf-8")
+    assert "scripts\\run_server.py" in launch_bat
+    assert "--headless" in launch_bat
+    assert "if %errorlevel%==0" not in launch_bat
+    assert "data\\server.log" in launch_bat
+
+    install_bat = (project_root / "install.bat").read_text(encoding="utf-8")
+    assert "ensure_python.ps1" in install_bat
+    assert "OneDrive" in install_bat
+
+    # Verify People grid overlap fix & Results left-aligned toolbar
+    layout_css = (project_root / "static" / "css" / "layout.css").read_text(encoding="utf-8")
+    assert "grid-auto-rows: max-content;" in layout_css
+    assert "align-content: start;" in layout_css
+    results_css = (project_root / "static" / "css" / "components" / "results.css").read_text(encoding="utf-8")
+    assert "justify-content: flex-start;" in results_css
+
+
+def test_model_download_resumes_on_transient_network_drop(tmp_path: Path, monkeypatch):
+    import requests as req_mod
+
+    import core.model_hub as hub
+
+    target_file = tmp_path / "pet_detector" / "mdv6-yolov9c-int8.onnx"
+    monkeypatch.setattr(
+        hub,
+        "get_model_specs",
+        lambda: {
+            hub.PET_DETECTOR_ID: {
+                "id": hub.PET_DETECTOR_ID,
+                "category": "pet_detection",
+                "variant": None,
+                "is_default": True,
+                "url": "https://example.invalid/model.onnx",
+                "archive_type": "raw",
+                "model_dir": target_file.parent,
+                "required_files": [target_file],
+                "estimated_mb": 1.0,
+                "requires": [],
+                "metrics": None,
+            }
+        },
+    )
+
+    payload_part1 = b"A" * 2048
+    payload_part2 = b"B" * 2048
+    seen_ranges: list[str | None] = []
+    calls = {"n": 0}
+
+    class _StreamResp:
+        def __init__(self, status: int, chunks: list[bytes], fail_after_first: bool = False):
+            self.status_code = status
+            self._chunks = chunks
+            self._fail = fail_after_first
+            self.headers = {"Content-Length": str(sum(len(c) for c in chunks))}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise req_mod.HTTPError(f"HTTP {self.status_code}")
+
+        def iter_content(self, chunk_size=131072):
+            for idx, ch in enumerate(self._chunks):
+                yield ch
+                if self._fail and idx == 0:
+                    raise req_mod.ConnectionError("transient drop")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    def _fake_get(url, headers=None, stream=True, timeout=None, allow_redirects=True):
+        calls["n"] += 1
+        seen_ranges.append((headers or {}).get("Range"))
+        if calls["n"] == 1:
+            return _StreamResp(200, [payload_part1, payload_part2], fail_after_first=True)
+        return _StreamResp(206, [payload_part2], fail_after_first=False)
+
+    monkeypatch.setattr(hub.requests, "get", _fake_get)
+    monkeypatch.setattr(hub.time, "sleep", lambda _s: None)
+
+    mgr = hub.ModelDownloadManager()
+    task = hub.ModelDownloadTask("dl_resume_test", [hub.PET_DETECTOR_ID], [])
+    mgr._download_single_model(task, hub.PET_DETECTOR_ID)
+
+    assert calls["n"] == 2
+    assert seen_ranges == [None, f"bytes={len(payload_part1)}-"]
+    assert target_file.exists()
+    assert target_file.read_bytes() == payload_part1 + payload_part2
+
+
+def test_release_version_synchronized_across_all_manifests():
+    import json
+    import re
+
+    from core.config import APP_VERSION
+
+    root = Path(__file__).resolve().parent.parent
+    pkg_ver = json.loads((root / "package.json").read_text(encoding="utf-8"))["version"]
+    tauri_conf_ver = json.loads((root / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))["version"]
+    cargo_toml = (root / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml, re.M)
+    assert m is not None
+    cargo_ver = m.group(1)
+
+    assert pkg_ver == APP_VERSION
+    assert tauri_conf_ver == APP_VERSION
+    assert cargo_ver == APP_VERSION
+
+
+def test_probe_source_validates_without_creating_event(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from app import app
+
+    client = TestClient(app)
+    before = client.get("/api/events").json()
+
+    # Empty source rejected without touching DB
+    r_empty = client.post("/api/probe-source", json={"source_type": "folder", "source": ""})
+    assert r_empty.status_code == 200
+    assert r_empty.json()["ok"] is False
+    assert r_empty.json()["error_code"] == "empty_source"
+
+    # Nonexistent folder rejected
+    r_missing = client.post(
+        "/api/probe-source",
+        json={"source_type": "folder", "source": str(tmp_path / "does_not_exist")},
+    )
+    assert r_missing.status_code == 200
+    assert r_missing.json()["ok"] is False
+    assert r_missing.json()["error_code"] == "folder_not_found"
+
+    # Empty existing folder rejected
+    empty_dir = tmp_path / "Empty_Shoot"
+    empty_dir.mkdir()
+    r_zero = client.post("/api/probe-source", json={"source_type": "folder", "source": str(empty_dir)})
+    assert r_zero.status_code == 200
+    assert r_zero.json()["ok"] is False
+    assert r_zero.json()["error_code"] == "folder_empty"
+
+    # Valid folder with photo accepted + suggested title inferred
+    valid_dir = tmp_path / "Gala_2026"
+    valid_dir.mkdir()
+    _make_synthetic_jpeg(valid_dir / "IMG_0001.jpg", size=(120, 120))
+    r_ok = client.post("/api/probe-source", json={"source_type": "folder", "source": str(valid_dir)})
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["ok"] is True
+    assert body["photo_count"] == 1
+    assert body["suggested_title"] == "Gala 2026"
+
+    # Confirm zero events were created during probing
+    after = client.get("/api/events").json()
+    assert len(after) == len(before)
+
+
+
+

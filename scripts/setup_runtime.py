@@ -238,8 +238,20 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
 
 
 def _pip(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    cmd = [sys.executable, "-m", "pip", *args]
-    return subprocess.run(cmd, check=check)
+    extra: list[str] = []
+    if args and args[0] == "install":
+        extra = ["--retries", "10", "--timeout", "60"]
+    cmd = [sys.executable, "-m", "pip", *args[:1], *extra, *args[1:]]
+    proc = subprocess.run(cmd, check=False)
+    if check and proc.returncode != 0:
+        print(
+            "[Focal] ERROR: pip command failed. If you are on a restricted/corporate network or see "
+            "TLS/certificate errors (e.g. CRYPT_E_REVOCATION_OFFLINE on Windows), check your proxy, "
+            "system clock, or try another network.",
+            file=sys.stderr,
+        )
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+    return proc
 
 
 def _uninstall_conflicting_ort() -> None:
@@ -381,7 +393,9 @@ def main() -> int:
 
     if args.install_deps:
         install_base_dependencies()
-    install_best_runtime(cpu_only=args.cpu_only)
+    provider = install_best_runtime(cpu_only=args.cpu_only)
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    print(f"[Focal] Runtime ready: Python {py_ver} · Active provider: {provider}")
     return 0
 
 

@@ -20,7 +20,7 @@ from core.face_engine import (
     resolve_person_references,
     save_person_ref_embeddings,
 )
-from core.geo_exif import prepare_metadata_plan, write_prepared_metadata
+from core.geo_exif import build_chronological_positions, prepare_metadata_plan, write_prepared_metadata
 from core.model_hub import (
     HUMAN_MODEL_ID,
     PET_DETECTOR_ID,
@@ -1036,7 +1036,7 @@ def export_matches(
     gps_mode = loc.get("gps_mode") if loc.get("gps_mode") in ("hybrid", "overwrite") else "hybrid"
     date_config = event.get("date_config") or None
 
-    photo_order = {fname: idx for idx, fname in enumerate(photo_map.keys())}
+    photo_positions = build_chronological_positions(list(photo_map.keys()))
     photo_count = max(len(photo_map), 1)
 
     prev_results = load_event_results(event["id"]) or {}
@@ -1106,8 +1106,8 @@ def export_matches(
                     apply_gps_if_missing=apply_gps,
                     gps_mode=gps_mode,
                     date_config=date_config,
-                    photo_index=photo_order.get(fn, 0),
-                    total_photos=photo_count,
+                    photo_index=photo_positions.get(fn, (0, photo_count))[0],
+                    total_photos=photo_positions.get(fn, (0, photo_count))[1],
                 ): fn
                 for fn, src in unique_fnames.items()
             }

@@ -40,6 +40,19 @@
     ping();
     const timer = setInterval(ping, 5000);
 
+    let sessionStream = null;
+    if (typeof EventSource !== "undefined") {
+      try {
+        sessionStream = new EventSource(`/api/session/stream?client_id=${encodeURIComponent(CLIENT_ID)}`);
+        sessionStream.onopen = () => {
+          failStreak = 0;
+          if (onStatusChange) onStatusChange(true);
+        };
+      } catch {
+        sessionStream = null;
+      }
+    }
+
     const onReturn = () => {
       if (document.visibilityState === "visible") ping();
     };
@@ -48,6 +61,12 @@
     window.addEventListener("pageshow", ping);
 
     const notifyClosed = () => {
+      if (sessionStream) {
+        try {
+          sessionStream.close();
+        } catch {}
+        sessionStream = null;
+      }
       const url = `/api/tab-closed?client_id=${encodeURIComponent(CLIENT_ID)}`;
       if (navigator.sendBeacon) {
         navigator.sendBeacon(url, "");
@@ -60,6 +79,11 @@
 
     return () => {
       clearInterval(timer);
+      if (sessionStream) {
+        try {
+          sessionStream.close();
+        } catch {}
+      }
       document.removeEventListener("visibilitychange", onReturn);
       window.removeEventListener("focus", ping);
       window.removeEventListener("pageshow", ping);

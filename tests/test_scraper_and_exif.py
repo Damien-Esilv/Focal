@@ -548,3 +548,298 @@ def test_collect_local_images_recursive_subfolders_and_preview(tmp_path: Path, m
 
     r_miss = client.get("/api/events/evt_local_nested/preview/ignored_hidden.jpg")
     assert r_miss.status_code == 404
+
+
+def test_cloud_drive_resolvers_and_probe_centering(tmp_path: Path, monkeypatch):
+    import io
+    import zipfile
+
+    import core.cloud_sources as cs
+    from core.scraper import _safe_filename_from_url
+
+    # 1. Provider detection
+    assert cs.detect_cloud_provider("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQr") == "google_drive"
+    assert cs.detect_cloud_provider("https://www.icloud.com/sharedalbum/#B0z5qAGN1ABCDEF") == "icloud_shared"
+    assert cs.detect_cloud_provider("https://1drv.ms/f/s!AExampleShareToken") == "onedrive"
+    assert cs.detect_cloud_provider("https://www.dropbox.com/scl/fo/abc123/xyz?rlkey=1") == "dropbox"
+    assert cs.detect_cloud_provider("https://photos.app.goo.gl/AbCdEfGh123") == "google_photos"
+    assert cs.detect_cloud_provider("https://poletech.fr/2026/11/17/3v-yellow-8/") is None
+
+    # 2. Google Drive embedded folder view (photos + subfolder + private auth)
+    gdrive_html = """
+    <html><body>
+      <div class="flip-entry" id="entry-1PhotoIdAlpha123">
+        <a href="https://drive.google.com/file/d/1PhotoIdAlpha123/view"></a>
+        <div class="flip-entry-title">IMG_001.jpg</div>
+      </div>
+      <div class="flip-entry" id="entry-1SubFolderId9999">
+        <a href="https://drive.google.com/drive/folders/1SubFolderId9999"></a>
+        <div class="flip-entry-title">Cocktail</div>
+      </div>
+    </body></html>
+    """
+
+    class _MockResp:
+        def __init__(self, status=200, text="", json_data=None, headers=None, url="", raw_bytes=b""):
+            self.status_code = status
+            self.text = text
+            self._json = json_data
+            self.headers = headers or {}
+            self.url = url
+            self._raw = raw_bytes
+
+        def json(self):
+            return self._json
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def iter_content(self, chunk_size=65536):
+            yield self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class _MockSession:
+        def __init__(self, handler):
+            self.headers = {}
+            self._handler = handler
+
+        def get(self, url, **kw):
+            return self._handler("GET", url, kw)
+
+        def post(self, url, **kw):
+            return self._handler("POST", url, kw)
+
+        def head(self, url, **kw):
+            return self._handler("HEAD", url, kw)
+
+        def close(self):
+            pass
+
+    sess_gd = _MockSession(lambda _m, u, _kw: _MockResp(200, text=gdrive_html, url=u))
+    gd_urls, gd_probe = cs.resolve_cloud_source(
+        "https://drive.google.com/drive/folders/1RootFolderId1234", session=sess_gd
+    )
+    assert len(gd_urls) == 1
+    assert "id=1PhotoIdAlpha123&export=download&confirm=t" in gd_urls[0]
+    assert _safe_filename_from_url(gd_urls[0], {}) == "IMG_001.jpg"
+    assert gd_probe["photo_count"] == 1
+    assert len(gd_probe["subgalleries"]) == 1 and gd_probe["subgalleries"][0]["title"] == "Cocktail"
+
+    # Private Google Drive redirect -> cloud_auth_required
+    sess_priv = _MockSession(lambda _m, _u, _kw: _MockResp(200, text="", url="https://accounts.google.com/ServiceLogin"))
+    _, priv_probe = cs.resolve_cloud_source(
+        "https://drive.google.com/drive/folders/1PrivateId1234567", session=sess_priv
+    )
+    assert priv_probe["access_reason"] == "cloud_auth_required"
+
+    # 3. iCloud Shared Album with 330 partition redirect
+    def _icloud_handler(_m, u, _kw):
+        if "p01-sharedstreams" in u and "webstream" in u:
+            return _MockResp(330, headers={"X-Apple-MMe-Host": "p25-sharedstreams.icloud.com"})
+        if "webstream" in u:
+            return _MockResp(
+                200,
+                json_data={
+                    "photos": [
+                        {
+                            "photoGuid": "GUID12345678",
+                            "derivatives": {
+                                "small": {"checksum": "cs_sm", "width": 400, "height": 300},
+                                "full": {"checksum": "cs_hd", "width": 4000, "height": 3000},
+                            },
+                        }
+                    ]
+                },
+            )
+        return _MockResp(
+            200,
+            json_data={"items": {"cs_hd": {"url_location": "cvws.icloud-content.com", "url_path": "/B/full_photo.jpg"}}},
+        )
+
+    ic_urls, ic_probe = cs.resolve_cloud_source(
+        "https://www.icloud.com/sharedalbum/#A0z5qAGN1ABCDEF", session=_MockSession(_icloud_handler)
+    )
+    assert len(ic_urls) == 1 and "cvws.icloud-content.com/B/full_photo.jpg" in ic_urls[0]
+    assert ic_probe["photo_count"] == 1
+
+    # 4. OneDrive public folder + SharePoint private rejection
+    od_json = {
+        "value": [
+            {
+                "name": "party_01.jpg",
+                "file": {"mimeType": "image/jpeg"},
+                "@microsoft.graph.downloadUrl": "https://public.bn.files.1drv.com/dl/party_01",
+            },
+            {"name": "Afterparty", "folder": {"childCount": 12}, "webUrl": "https://1drv.ms/f/sub"},
+        ]
+    }
+    od_urls, od_probe = cs.resolve_cloud_source(
+        "https://1drv.ms/f/s!AExampleShareToken",
+        session=_MockSession(lambda _m, u, _kw: _MockResp(200, json_data=od_json, url=u)),
+    )
+    assert len(od_urls) == 1 and _safe_filename_from_url(od_urls[0], {}) == "party_01.jpg"
+    assert len(od_probe["subgalleries"]) == 1
+
+    _, sp_probe = cs.resolve_cloud_source(
+        "https://contoso.sharepoint.com/sites/team/Shared",
+        session=_MockSession(lambda _m, u, _kw: _MockResp(403, url=u)),
+    )
+    assert sp_probe["access_reason"] == "cloud_auth_required"
+
+    # 5. Dropbox ZIP extraction
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Album/shot_01.jpg", b"\xff\xd8\xff\xe0" + b"0" * 1200)
+        zf.writestr("__MACOSX/._shot_01.jpg", b"junk")
+    extracted = cs.download_dropbox_zip_images(
+        "https://www.dropbox.com/scl/fo/abc/xyz?dl=1",
+        tmp_path / "dbx_out",
+        session=_MockSession(lambda _m, u, _kw: _MockResp(200, raw_bytes=buf.getvalue(), url=u)),
+    )
+    assert [p.name for p in extracted] == ["shot_01.jpg"]
+
+    # 6. Probe status box centered under home URL bar
+    results_css = (Path(__file__).resolve().parent.parent / "static" / "css" / "components" / "results.css").read_text(encoding="utf-8")
+    probe_block = results_css.split(".probe-status-box {", 1)[1].split("}", 1)[0]
+    assert "display: flex;" in probe_block
+    assert "width: fit-content;" in probe_block
+    assert "margin: 0.65rem auto 0;" in probe_block
+
+
+def test_per_camera_natural_chronological_date_interpolation():
+    from datetime import datetime
+
+    from core.geo_exif import build_chronological_positions, resolve_photo_datetime
+
+    files = [
+        "yellow-148-1-scaled.jpg",
+        "yellow-16-1-scaled.jpg",
+        "yellow-1-scaled.jpg",
+        "ShootBureauDVJ-500-scaled.jpg",
+        "ShootBureauDVJ-10-scaled.jpg",
+        "ShootBureauDVJ-250-scaled.jpg",
+    ]
+    positions = build_chronological_positions(files)
+
+    # Natural numeric order per photographer series
+    assert positions["yellow-1-scaled.jpg"] == (0, 3)
+    assert positions["yellow-16-1-scaled.jpg"] == (1, 3)
+    assert positions["yellow-148-1-scaled.jpg"] == (2, 3)
+    assert positions["ShootBureauDVJ-10-scaled.jpg"] == (0, 3)
+    assert positions["ShootBureauDVJ-250-scaled.jpg"] == (1, 3)
+    assert positions["ShootBureauDVJ-500-scaled.jpg"] == (2, 3)
+
+    cfg = {
+        "enabled": True,
+        "start_date": "2026-12-12",
+        "start_time": "20:00",
+        "end_date": "2026-12-13",
+        "end_time": "05:00",
+        "mode": "fix_missing_or_suspect",
+    }
+    dt_y16, st1 = resolve_photo_datetime(None, cfg, *positions["yellow-16-1-scaled.jpg"])
+    dt_y148, st2 = resolve_photo_datetime(None, cfg, *positions["yellow-148-1-scaled.jpg"])
+    assert st1 == "date_interpolated" and st2 == "date_interpolated"
+    assert dt_y16 == datetime(2026, 12, 13, 0, 30, 0)
+    assert dt_y148 == datetime(2026, 12, 13, 5, 0, 0)
+    assert dt_y16 < dt_y148
+
+
+def test_original_url_upgrades_and_download_fallback(tmp_path: Path):
+    from core.scraper import download_images, get_original_url_candidates
+
+    # WordPress -scaled -> tries unscaled original first, falls back to -scaled
+    wp_cands = get_original_url_candidates("https://poletech.fr/wp-content/uploads/2026/11/PTR_0007-1-scaled.jpg")
+    assert wp_cands == [
+        "https://poletech.fr/wp-content/uploads/2026/11/PTR_0007-1.jpg",
+        "https://poletech.fr/wp-content/uploads/2026/11/PTR_0007-1-scaled.jpg",
+    ]
+
+    # Jetpack / Photon CDN -> strips resize/w/strip params
+    jp_cands = get_original_url_candidates("https://i0.wp.com/example.org/photo.jpg?resize=1024%2C683&strip=all")
+    assert jp_cands[0] == "https://i0.wp.com/example.org/photo.jpg"
+
+    # Squarespace -> ?format=original
+    sq_cands = get_original_url_candidates("https://images.squarespace-cdn.com/content/v1/abc/shot.jpg?format=750w")
+    assert "format=original" in sq_cands[0]
+
+    # Shopify -> strips _1024x1024
+    sh_cands = get_original_url_candidates("https://cdn.shopify.com/s/files/1/img_1024x1024.jpg")
+    assert sh_cands[0] == "https://cdn.shopify.com/s/files/1/img.jpg"
+
+    # Cloudinary -> strips transform segments
+    cl_cands = get_original_url_candidates("https://res.cloudinary.com/demo/image/upload/w_800,q_auto,f_auto/v123/party.jpg")
+    assert cl_cands[0] == "https://res.cloudinary.com/demo/image/upload/v123/party.jpg"
+
+    # Google Drive direct -> fallback lh3 =s0
+    gd_cands = get_original_url_candidates("https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKl&export=download&confirm=t")
+    assert gd_cands == [
+        "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKl&export=download&confirm=t",
+        "https://lh3.googleusercontent.com/d/1AbCdEfGhIjKl=s0",
+    ]
+
+    # download_images: prefers unscaled original when 200 JPEG, and falls back when 404 or HTML interstitial
+    class _FakeResp:
+        def __init__(self, status: int, ctype: str, body: bytes):
+            self.status_code = status
+            self.headers = {"Content-Type": ctype}
+            self._body = body
+
+        def iter_content(self, chunk_size=65536):
+            yield self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class _FakeSess:
+        def __init__(self):
+            self.headers = {}
+            self.requested: list[str] = []
+
+        def mount(self, *_a, **_k):
+            pass
+
+        def get(self, url, **_k):
+            self.requested.append(url)
+            if url.endswith("PTR_0007-1.jpg"):
+                return _FakeResp(200, "image/jpeg", b"\xff\xd8\xff\xe1ORIGINAL_WITH_EXIF")
+            if url.endswith("MISSING_ORIG.jpg"):
+                return _FakeResp(404, "text/html", b"<html>Not Found</html>")
+            if url.endswith("MISSING_ORIG-scaled.jpg"):
+                return _FakeResp(200, "image/jpeg", b"\xff\xd8\xff\xe0SCALED_FALLBACK")
+            if "drive.usercontent.google.com" in url:
+                return _FakeResp(200, "text/html", b"<!DOCTYPE html><html>Virus scan warning</html>")
+            if "lh3.googleusercontent.com/d/1DriveFallback123=s0" in url:
+                return _FakeResp(200, "image/jpeg", b"\xff\xd8\xff\xe0DRIVE_LH3_FALLBACK")
+            return _FakeResp(404, "text/plain", b"")
+
+        def close(self):
+            pass
+
+    sess = _FakeSess()
+    out = download_images(
+        [
+            "https://poletech.fr/wp-content/uploads/PTR_0007-1-scaled.jpg",
+            "https://poletech.fr/wp-content/uploads/MISSING_ORIG-scaled.jpg",
+            "https://drive.usercontent.google.com/download?id=1DriveFallback123&export=download&confirm=t#focal_name=drive_shot.jpg",
+        ],
+        tmp_path / "dl",
+        max_workers=1,
+        session=sess,
+    )
+    by_name = {p.name: p.read_bytes() for p in out}
+    assert by_name["PTR_0007-1-scaled.jpg"] == b"\xff\xd8\xff\xe1ORIGINAL_WITH_EXIF"
+    assert by_name["MISSING_ORIG-scaled.jpg"] == b"\xff\xd8\xff\xe0SCALED_FALLBACK"
+    assert by_name["drive_shot.jpg"] == b"\xff\xd8\xff\xe0DRIVE_LH3_FALLBACK"
+
+
+

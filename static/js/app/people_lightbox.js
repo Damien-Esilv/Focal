@@ -60,9 +60,110 @@
     requestAnimationFrame(updateAllSliders);
   }
 
+  let pendingPreviewUrls = [];
+
+  function revokePendingPreviewUrls() {
+    for (const u of pendingPreviewUrls) {
+      try {
+        URL.revokeObjectURL(u);
+      } catch {}
+    }
+    pendingPreviewUrls = [];
+  }
+
+  function formatFileSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+
+  function appendPendingFiles(incomingFiles) {
+    const existingKeys = new Set(state.pendingFiles.map((f) => `${f.name}|${f.size}|${f.lastModified}`));
+    for (const f of incomingFiles || []) {
+      const key = `${f.name}|${f.size}|${f.lastModified}`;
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
+        state.pendingFiles.push(f);
+      }
+    }
+    updateDropLabel();
+  }
+
   function updateDropLabel() {
     const n = state.pendingFiles.length;
     $("new-person-files-label").textContent = n ? t("dropzone_ready", { n }) : t("dropzone_idle");
+
+    const dropzone = $("new-person-dropzone");
+    const emptyState = $("dropzone-empty-state");
+    const panel = $("pending-files-panel");
+    const countEl = $("pending-files-count");
+    const listEl = $("pending-files-preview");
+    const gridBtn = $("btn-pending-view-grid");
+    const listBtn = $("btn-pending-view-list");
+    if (!panel || !listEl) return;
+
+    revokePendingPreviewUrls();
+    listEl.innerHTML = "";
+    if (dropzone) dropzone.classList.toggle("has-files", n > 0);
+    if (emptyState) emptyState.classList.toggle("hidden", n > 0);
+    if (!n) {
+      panel.classList.add("hidden");
+      return;
+    }
+
+    const mode = state.pendingPreviewMode === "list" ? "list" : "grid";
+    panel.classList.remove("hidden");
+    if (countEl) countEl.textContent = t("pending_files_count", { n });
+    if (gridBtn) gridBtn.classList.toggle("active", mode === "grid");
+    if (listBtn) listBtn.classList.toggle("active", mode === "list");
+    listEl.classList.toggle("is-grid", mode === "grid");
+    listEl.classList.toggle("is-list", mode === "list");
+
+    state.pendingFiles.forEach((file, idx) => {
+      const objUrl = URL.createObjectURL(file);
+      pendingPreviewUrls.push(objUrl);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = mode === "list" ? "pending-thumb-remove pending-list-remove" : "pending-thumb-remove";
+      removeBtn.title = t("btn_remove_pending");
+      removeBtn.textContent = "×";
+      removeBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        state.pendingFiles.splice(idx, 1);
+        updateDropLabel();
+      });
+
+      if (mode === "list") {
+        const row = document.createElement("div");
+        row.className = "pending-list-row";
+        const img = document.createElement("img");
+        img.className = "pending-list-thumb";
+        img.src = objUrl;
+        img.alt = file.name;
+        const info = document.createElement("div");
+        info.className = "pending-list-info";
+        const nameEl = document.createElement("span");
+        nameEl.className = "pending-list-name";
+        nameEl.textContent = file.name;
+        const sizeEl = document.createElement("span");
+        sizeEl.className = "pending-list-size";
+        sizeEl.textContent = formatFileSize(file.size);
+        info.append(nameEl, sizeEl);
+        row.append(img, info, removeBtn);
+        listEl.appendChild(row);
+      } else {
+        const card = document.createElement("div");
+        card.className = "pending-thumb-card";
+        card.title = file.name;
+        const img = document.createElement("img");
+        img.src = objUrl;
+        img.alt = file.name;
+        card.append(img, removeBtn);
+        listEl.appendChild(card);
+      }
+    });
   }
 
   async function refreshPeopleOnly() {
@@ -76,22 +177,44 @@
     showToast(t("toast_analyzing_refs"));
     try {
       const res = await api(`/api/people/${personId}/photos`, { method: "POST", body: fd });
-      const validAdded = (res.added || []).filter((r) => r.valid).length;
+      const added = res.added || [];
+      const validAdded = added.filter((r) => r.valid).length;
+      const needsConfirmAdded = added.filter((r) => r.needs_confirmation).length;
+      const noFaceAdded = added.filter((r) => !r.valid && !r.needs_confirmation && r.face_count === 0).length;
       await refreshPeopleOnly();
       const status = await api("/api/status");
       updateModelStatus(status.model);
+
+      const personObj = state.people.find((p) => p.id === personId);
+      const personName = (personObj && personObj.name) || "";
+      let showedWarning = false;
+
       if (res.models_pending) {
-        showToast(t("toast_refs_pending_model", { added: res.added.length }));
+        showToast(t("toast_refs_pending_model", { added: added.length }));
+      } else if (needsConfirmAdded > 0) {
+        showToast(
+          t("toast_refs_need_face_pick", { name: personName, count: needsConfirmAdded }),
+          true
+        );
+        showedWarning = true;
+      } else if (validAdded === 0 && noFaceAdded > 0) {
+        showToast(
+          t("toast_refs_no_face_detected", { name: personName, count: noFaceAdded }),
+          true
+        );
+        showedWarning = true;
       } else {
-        showToast(t("toast_refs_uploaded", { added: res.added.length, valid: validAdded }));
+        showToast(t("toast_refs_uploaded", { added: added.length, valid: validAdded }));
       }
       if (res.shared_to && res.shared_to.length) {
         setTimeout(() => {
           showToast(t("toast_shared_to_people", { names: res.shared_to.join(", ") }));
-        }, 1200);
+        }, showedWarning ? 2800 : 1200);
       }
+      return { showedWarning, validAdded, needsConfirmAdded };
     } catch (err) {
       showToast(err.message, true);
+      return { showedWarning: true, validAdded: 0, needsConfirmAdded: 0 };
     }
   }
 
@@ -140,7 +263,7 @@
             showToast(t("toast_ref_removed"));
           },
           onDeletePerson: async (pid) => {
-            if (!confirm(t("confirm_del_person"))) return;
+            if (!(await FA.confirmDialog(t("confirm_del_person")))) return;
             await api(`/api/people/${pid}`, { method: "DELETE" });
             await FA.refreshAll();
             showToast(t("toast_person_deleted"));
@@ -542,8 +665,10 @@
     const fileInput = $("new-person-files");
     const dropzone = $("new-person-dropzone");
     fileInput.addEventListener("change", () => {
-      state.pendingFiles = Array.from(fileInput.files || []);
-      updateDropLabel();
+      if (fileInput.files && fileInput.files.length) {
+        appendPendingFiles(Array.from(fileInput.files));
+        fileInput.value = "";
+      }
     });
     dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
     dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
@@ -551,10 +676,38 @@
       e.preventDefault();
       dropzone.classList.remove("dragover");
       if (e.dataTransfer && e.dataTransfer.files.length) {
-        state.pendingFiles = Array.from(e.dataTransfer.files);
-        updateDropLabel();
+        appendPendingFiles(Array.from(e.dataTransfer.files));
       }
     });
+
+    const gridViewBtn = $("btn-pending-view-grid");
+    const listViewBtn = $("btn-pending-view-list");
+    const addPendingBtn = $("btn-pending-add");
+    const clearPendingBtn = $("btn-pending-clear");
+    if (gridViewBtn) {
+      gridViewBtn.addEventListener("click", () => {
+        state.pendingPreviewMode = "grid";
+        updateDropLabel();
+      });
+    }
+    if (listViewBtn) {
+      listViewBtn.addEventListener("click", () => {
+        state.pendingPreviewMode = "list";
+        updateDropLabel();
+      });
+    }
+    if (addPendingBtn) {
+      addPendingBtn.addEventListener("click", () => {
+        fileInput.click();
+      });
+    }
+    if (clearPendingBtn) {
+      clearPendingBtn.addEventListener("click", () => {
+        state.pendingFiles = [];
+        fileInput.value = "";
+        updateDropLabel();
+      });
+    }
 
     $("btn-create-person").addEventListener("click", async () => {
       const name = $("new-person-name").value.trim();
@@ -583,9 +736,14 @@
         state.newPetOwnersTouched = false;
         setNewPersonKind("person");
         updateDropLabel();
-        if (filesToUpload.length) await uploadPersonPhotos(person.id, filesToUpload);
+        let uploadResult = null;
+        if (filesToUpload.length) {
+          uploadResult = await uploadPersonPhotos(person.id, filesToUpload);
+        }
         await FA.refreshAll();
-        showToast(t("toast_person_added", { name: person.name }));
+        if (!uploadResult || !uploadResult.showedWarning) {
+          showToast(t("toast_person_added", { name: person.name }));
+        }
       } catch (err) {
         showToast(err.message, true);
       } finally {

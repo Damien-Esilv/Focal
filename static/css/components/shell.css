@@ -160,21 +160,21 @@ body[data-active-step="4"] .server-pill {
 
 .server-offline-banner {
   position: fixed;
-  top: 78px;
+  top: 94px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 600;
   display: inline-flex;
   align-items: center;
-  gap: 0.65rem;
-  padding: 0.7rem 1.3rem;
+  gap: 0.75rem;
+  padding: 0.55rem 0.7rem 0.55rem 1.2rem;
   border-radius: var(--radius-pill);
-  background: rgba(3, 27, 54, 0.92);
+  background: rgba(3, 27, 54, 0.94);
   border: 1px solid rgba(255, 44, 23, 0.55);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   color: var(--color-paper);
-  font-size: 0.875rem;
+  font-size: 0.85rem;
   font-weight: 600;
   max-width: 92vw;
 }
@@ -921,73 +921,103 @@ body.modal-scroll-locked {
 .drawer-check-updates:disabled { opacity: 0.45; cursor: default; }
 
 /* ============================================================
-   TOP-RIGHT FLOATING UPDATE CARD (ANTIGRAVITY-STYLE)
+   HEADER UPDATE PILL & POPOVER (LEFT OF LANGUAGE SWITCH)
    ============================================================ */
 @keyframes update_slide_in {
-  from { opacity: 0; transform: translate3d(0, -10px, 0) scale(0.97); }
+  from { opacity: 0; transform: translate3d(0, -6px, 0) scale(0.97); }
   to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
 }
 
 .update-widget {
-  position: fixed;
-  top: 78px;
-  right: clamp(1rem, 2.2vw, 2.25rem);
+  position: relative;
+  display: inline-flex;
+  align-items: center;
   z-index: 520;
-  width: min(350px, calc(100vw - 2rem));
-  border-radius: var(--radius-lg);
-  background: rgba(3, 27, 54, 0.94);
+  animation: update_slide_in 0.32s var(--ease-out-expo) both;
+}
+
+.update-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  height: 36px;
+  padding: 0 0.82rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(182, 255, 255, 0.34);
+  background: rgba(3, 27, 54, 0.86);
   backdrop-filter: blur(18px) saturate(140%);
   -webkit-backdrop-filter: blur(18px) saturate(140%);
-  border: 1px solid rgba(182, 255, 255, 0.28);
-  box-shadow: 0 18px 46px rgba(1, 10, 24, 0.42), 0 0 0 1px rgba(253, 255, 238, 0.06) inset;
+  box-shadow: 0 8px 24px rgba(2, 12, 27, 0.28);
   color: var(--color-paper);
-  overflow: hidden;
-  animation: update_slide_in 0.36s var(--ease-out-expo) both;
-}
-
-.update-widget-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.35rem;
-  padding: 0.62rem 0.7rem 0.62rem 0.85rem;
-}
-
-.update-widget-trigger {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  background: none;
-  border: none;
-  padding: 0.1rem 0;
-  color: inherit;
-  text-align: left;
+  font-family: var(--font-display);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
   cursor: pointer;
+  transition: transform 0.16s ease, border-color 0.2s ease, background 0.2s ease;
+}
+.update-pill-btn:hover {
+  border-color: var(--color-aqua);
+  background: rgba(11, 44, 82, 0.94);
+  transform: translateY(-1px);
+}
+.update-pill-btn:active { transform: scale(0.97); }
+body[data-active-step="2"] .update-pill-btn,
+body[data-active-step="4"] .update-pill-btn {
+  border-color: rgba(3, 27, 54, 0.16);
 }
 
 .update-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--color-aqua);
-  box-shadow: 0 0 10px rgba(182, 255, 255, 0.7);
+  box-shadow: 0 0 8px rgba(182, 255, 255, 0.75);
   animation: pulse_soft 2.4s ease-in-out infinite;
   flex-shrink: 0;
 }
 
-.update-widget-meta {
-  flex: 1 1 auto;
-  min-width: 0;
+.update-pill-label {
+  color: var(--color-paper);
+}
+
+.update-pill-version {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--color-aqua);
+}
+
+.update-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  width: min(360px, calc(100vw - 2rem));
+  border-radius: var(--radius-lg);
+  background: rgba(3, 27, 54, 0.96);
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  border: 1px solid rgba(182, 255, 255, 0.28);
+  box-shadow: 0 22px 54px rgba(1, 10, 24, 0.52), 0 0 0 1px rgba(253, 255, 238, 0.06) inset;
+  color: var(--color-paper);
+  padding: 0.85rem 0.95rem 0.9rem;
   display: flex;
   flex-direction: column;
-  gap: 0.05rem;
+  gap: 0.65rem;
+  animation: update_slide_in 0.24s var(--ease-out-expo) both;
+}
+
+.update-popover-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
 }
 
 .update-widget-title {
+  display: block;
   font-family: var(--font-display);
-  font-size: 0.84rem;
+  font-size: 0.86rem;
   font-weight: 700;
   letter-spacing: -0.01em;
   color: var(--color-paper);
@@ -995,22 +1025,11 @@ body.modal-scroll-locked {
 }
 
 .update-widget-version {
+  display: block;
   font-size: 0.73rem;
   color: var(--color-aqua);
   font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.update-chevron {
-  font-size: 0.82rem;
-  color: rgba(253, 255, 238, 0.65);
-  transition: transform 0.24s var(--ease-out-expo);
-  flex-shrink: 0;
-}
-.update-widget.is-expanded .update-chevron {
-  transform: rotate(180deg);
+  margin-top: 0.12rem;
 }
 
 .update-dismiss-btn {
@@ -1034,14 +1053,6 @@ body.modal-scroll-locked {
   color: var(--color-paper);
 }
 
-.update-widget-body {
-  border-top: 1px solid var(--border-dark);
-  padding: 0.8rem 0.9rem 0.85rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.65rem;
-}
-
 .update-widget-desc {
   margin: 0;
   font-size: 0.8rem;
@@ -1063,6 +1074,15 @@ body.modal-scroll-locked {
   word-break: break-word;
   max-height: 110px;
   overflow-y: auto;
+}
+
+.update-tauri-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.update-install-btn {
+  width: 100%;
 }
 
 .update-cmd-block {
@@ -1129,12 +1149,75 @@ body.modal-scroll-locked {
 }
 
 @media (max-width: 640px) {
-  .update-widget {
-    top: auto;
-    bottom: 16px;
-    right: 16px;
-    left: 16px;
+  .update-pill-version { display: none; }
+  .update-popover {
+    position: fixed;
+    top: 74px;
+    right: 12px;
+    left: 12px;
     width: auto;
   }
+}
+
+/* ============================================================
+   CUSTOM ACCESSIBLE CONFIRM / PROMPT DIALOG MODAL
+   ============================================================ */
+.app-dialog-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.25rem;
+}
+.app-dialog-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(2, 12, 27, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.app-dialog-card {
+  position: relative;
+  z-index: 1;
+  width: min(440px, 100%);
+  border-radius: var(--radius-lg);
+  background: rgba(3, 27, 54, 0.96);
+  border: 1px solid var(--border-dark-strong);
+  box-shadow: 0 24px 64px rgba(1, 10, 24, 0.62);
+  padding: 1.35rem 1.45rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  color: var(--color-paper);
+  animation: update_slide_in 0.24s var(--ease-out-expo) both;
+}
+.app-dialog-message {
+  margin: 0;
+  font-size: 0.94rem;
+  line-height: 1.5;
+  color: var(--color-paper);
+  white-space: pre-line;
+}
+.app-dialog-input {
+  width: 100%;
+}
+.app-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.65rem;
+}
+.app-dialog-actions button {
+  height: 40px;
+  min-width: 112px;
+  padding: 0 1.2rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.85rem;
+  line-height: 1;
+  box-sizing: border-box;
 }
 

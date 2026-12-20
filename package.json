@@ -1,0 +1,14 @@
+{
+  "name": "focal-desktop",
+  "version": "1.4.0",
+  "private": true,
+  "scripts": {
+    "build:sidecar": "python3 scripts/build_sidecar.py",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0"
+  }
+}

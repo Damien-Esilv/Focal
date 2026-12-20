@@ -1,4 +1,5 @@
 .venv/
+.python/
 data/
 __pycache__/
 *.py[cod]
@@ -10,3 +11,9 @@ Desktop.ini
 *.log
 *.lnk
 Launch Focal.desktop
+build/
+node_modules/
+src-tauri/target/
+src-tauri/binaries/focal-server*
+src-tauri/resources/focal-server/
+src-tauri/gen/

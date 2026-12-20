@@ -1,20 +1,23 @@
 """Focal Local Server — FastAPI entry point, static mounts, lifecycle watchdog, and routers."""
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import signal
 import sys
 import threading
 import time
+import traceback
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from core.config import APP_NAME, APP_VERSION, ASSETS_DIR, DEFAULT_OUTPUT_DIR, STATIC_DIR
+from core.config import APP_NAME, APP_VERSION, ASSETS_DIR, DEFAULT_OUTPUT_DIR, DEFAULT_PORT, STATIC_DIR
 from core.face_engine import engine
+from core.logging_utils import configure_runtime_logging, get_server_log_path
 from core.model_hub import model_manager
 from core.pet_engine import pet_engine
 from core.pipeline import pipeline
@@ -26,9 +29,24 @@ from routes.people import router as people_router
 from routes.people import share_group_photos_with_other_people as _share_group_photos_with_other_people
 from routes.results import router as results_router
 
+_logger = configure_runtime_logging()
+
 app = FastAPI(title=f"{APP_NAME} (Local)", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.mount("/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
+
+
+@app.exception_handler(Exception)
+async def _log_unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    _logger.error("Unhandled error on %s %s:\n%s", request.method, request.url.path, tb)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": f"Internal server error: {exc}",
+            "log_file": str(get_server_log_path()),
+        },
+    )
 
 
 @app.middleware("http")
@@ -43,6 +61,7 @@ async def _no_stale_static_cache(request: Request, call_next):
 # --- Auto-shutdown watchdog when all browser tabs close and no job is running ---
 _clients_lock = threading.Lock()
 _clients: dict[str, float] = {}
+_active_streams: set[str] = set()
 _ever_had_client = False
 _empty_since: float | None = None
 _HEARTBEAT_TTL_SEC = 1800.0
@@ -75,10 +94,10 @@ def _auto_shutdown_watchdog() -> None:
             continue
         now = time.monotonic()
         with _clients_lock:
-            stale = [cid for cid, ts in _clients.items() if now - ts > _HEARTBEAT_TTL_SEC]
+            stale = [cid for cid, ts in _clients.items() if now - ts > _HEARTBEAT_TTL_SEC and cid not in _active_streams]
             for cid in stale:
                 _clients.pop(cid, None)
-            has_clients = bool(_clients)
+            has_clients = bool(_clients) or bool(_active_streams)
             ever = _ever_had_client
             if has_clients:
                 _empty_since = None
@@ -172,10 +191,49 @@ def api_tab_closed(client_id: str = Query("default")) -> dict[str, Any]:
     global _empty_since
     with _clients_lock:
         _clients.pop(client_id, None)
-        if not _clients and _ever_had_client:
+        _active_streams.discard(client_id)
+        if not _clients and not _active_streams and _ever_had_client:
             _empty_since = time.monotonic()
         count = len(_clients)
     return {"ok": True, "clients": count}
+
+
+@app.get("/api/session/stream")
+async def api_session_stream(request: Request, client_id: str = Query("default")) -> StreamingResponse:
+    """Lightweight SSE keep-alive: keeps the server alive as long as the browser tab stays open."""
+    global _ever_had_client, _empty_since
+
+    with _clients_lock:
+        _active_streams.add(client_id)
+        _clients[client_id] = time.monotonic()
+        _ever_had_client = True
+        _empty_since = None
+
+    async def event_generator():
+        global _empty_since
+        try:
+            yield "event: connected\ndata: ok\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                await asyncio.sleep(20.0)
+                with _clients_lock:
+                    _clients[client_id] = time.monotonic()
+                yield ": keep-alive\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            with _clients_lock:
+                _active_streams.discard(client_id)
+                _clients.pop(client_id, None)
+                if not _clients and not _active_streams and _ever_had_client:
+                    _empty_since = time.monotonic()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/shutdown")
@@ -194,3 +252,16 @@ __all__ = [
     "_cleanup_cache_if_enabled",
     "_share_group_photos_with_other_people",
 ]
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
+    _logger.info("Launching Focal directly via app.py on http://127.0.0.1:%s", port)
+    try:
+        uvicorn.run(app, host="127.0.0.1", port=port, log_level="info", use_colors=False)
+    except BaseException as exc:
+        if not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            _logger.critical("Fatal error running app.py:\n%s", traceback.format_exc())
+            raise

@@ -48,6 +48,7 @@
       btn_new_search: "Nouvelle source",
       events_eyebrow: "Événements",
       btn_new_event: "+ Nouveau",
+      btn_new_event_short: "Nouveau",
       model_eyebrow: "Modèle IA local",
       model_ready: "{model} · prêt",
       model_loading: "{model} · chargement…",
@@ -93,7 +94,7 @@
       source_type_url: "Site web (URL)",
       source_type_folder: "Dossier local",
       label_source_url: "Lien de la galerie photo",
-      hint_source_url: "Compatible Envira Gallery, WordPress, Lightbox et pages photos HD.",
+      hint_source_url: "Compatible Envira Gallery, WordPress, Lightbox, Google Drive, iCloud, OneDrive, Dropbox et Google Photos (liens publics).",
       label_source_folder: "Chemin du dossier source",
       btn_pick_finder: "Choisir dans Finder…",
       label_output_dir: "Dossier de sortie (hors dossier de code)",
@@ -300,6 +301,9 @@
       probe_err_timeout: "Délai dépassé : le site met trop de temps à répondre.",
       probe_err_http: "Le site a renvoyé une erreur HTTP {status}.",
       probe_err_no_photos: "Aucune photo détectée à cette adresse (vérifiez le lien ou utilisez un dossier local).",
+      probe_err_empty_source: "Veuillez coller un lien de galerie ou choisir un dossier local avant de continuer.",
+      probe_err_folder_not_found: "Dossier introuvable. Vérifiez le chemin ou utilisez le bouton Parcourir.",
+      probe_err_folder_empty: "Aucune photo compatible (JPG, PNG, WEBP) trouvée dans ce dossier.",
       probe_err_unreachable: "Impossible d'accéder à cette adresse : {detail}",
       probe_err_invalid_url: "URL invalide : elle doit commencer par http:// ou https://.",
       probe_subgallery_warning: "Photos trouvées sur la page principale, mais l'analyse des sous-galeries a rencontré un avertissement : {detail}",
@@ -399,6 +403,27 @@
       update_hint_git: "Collez cette commande dans votre terminal, puis relancez Focal.",
       update_hint_zip: "Téléchargez la dernière release sur GitHub, remplacez le dossier puis lancez cette commande.",
       update_version_label: "v{version}",
+      btn_view_grid: "Grille",
+      btn_view_list: "Liste",
+      btn_clear_pending: "Vider",
+      btn_add_more_pending: "+ Ajouter",
+      pending_files_count: "{n} photo(s) prête(s)",
+      btn_remove_pending: "Retirer cette photo",
+      toast_refs_need_face_pick: "{name} : {count} photo(s) de groupe à confirmer — cliquez dessus pour sélectionner son visage.",
+      toast_refs_no_face_detected: "{name} : aucun visage détecté sur {count} photo(s) — essayez une photo plus nette ou sélectionnez le visage manuellement.",
+      confirm_unvalidated_people: "Attention : {names} n'a aucun visage validé (ex. photos de groupe à confirmer) et ne sera pas pris en compte dans l'analyse.\n\nCliquez sur Annuler pour sélectionner son visage d'abord, ou OK pour lancer l'analyse sans cette personne.",
+      toast_select_face_first: "Sélectionnez un visage pour : {names}",
+      probe_err_cloud_auth: "Ce lien cloud est privé ou nécessite une connexion. Activez le partage public (« Tous les utilisateurs disposant du lien ») ou téléchargez le dossier en local.",
+      btn_install_restart: "Installer et redémarrer",
+      update_installing: "Téléchargement… {pct} %",
+      update_restarting: "Installation et redémarrage…",
+      update_tauri_hint: "Télécharge et installe automatiquement la mise à jour puis redémarre Focal.",
+      update_install_failed: "Échec de la mise à jour automatique : {detail}",
+      btn_confirm_ok: "Confirmer",
+      btn_restart_server: "Relancer le serveur",
+      restarting_server: "Redémarrage…",
+      server_reconnected: "Serveur reconnecté !",
+      server_restart_manual_hint: "Relancez Focal.app (ou ./start.sh) puis cliquez sur Relancer le serveur.",
     },
 
     en: {
@@ -449,6 +474,7 @@
       btn_new_search: "Switch Source",
       events_eyebrow: "Events",
       btn_new_event: "+ New",
+      btn_new_event_short: "New",
       model_eyebrow: "Local AI Model",
       model_ready: "{model} · ready",
       model_loading: "{model} · loading…",
@@ -494,7 +520,7 @@
       source_type_url: "Website (URL)",
       source_type_folder: "Local folder",
       label_source_url: "Photo gallery URL",
-      hint_source_url: "Supports Envira Gallery, WordPress, Lightbox, and full-res photo pages.",
+      hint_source_url: "Supports Envira Gallery, WordPress, Lightbox, Google Drive, iCloud, OneDrive, Dropbox & Google Photos (public links).",
       label_source_folder: "Source folder path",
       btn_pick_finder: "Choose in Finder…",
       label_output_dir: "Output folder (outside code directory)",
@@ -701,6 +727,9 @@
       probe_err_timeout: "Connection timed out: the site took too long to respond.",
       probe_err_http: "The server returned HTTP error {status}.",
       probe_err_no_photos: "No photos detected at this URL (check the link or try a local folder).",
+      probe_err_empty_source: "Please paste a gallery link or pick a local folder before continuing.",
+      probe_err_folder_not_found: "Folder not found. Check the path or use the Browse button.",
+      probe_err_folder_empty: "No supported photos (JPG, PNG, WEBP) found in this folder.",
       probe_err_unreachable: "Unable to reach this URL: {detail}",
       probe_err_invalid_url: "Invalid URL: must start with http:// or https://.",
       probe_subgallery_warning: "Photos were found on the main page, though sub-gallery detection raised a notice: {detail}",
@@ -800,6 +829,27 @@
       update_hint_git: "Paste this command in your terminal, then relaunch Focal.",
       update_hint_zip: "Download the latest release from GitHub, replace the folder, then run this command.",
       update_version_label: "v{version}",
+      btn_view_grid: "Grid",
+      btn_view_list: "List",
+      btn_clear_pending: "Clear",
+      btn_add_more_pending: "+ Add",
+      pending_files_count: "{n} photo(s) ready",
+      btn_remove_pending: "Remove this photo",
+      toast_refs_need_face_pick: "{name}: {count} group photo(s) need confirmation — click a photo to select their face.",
+      toast_refs_no_face_detected: "{name}: no face detected on {count} photo(s) — try a clearer photo or pick the face manually.",
+      confirm_unvalidated_people: "Warning: {names} has no confirmed face yet (e.g. unconfirmed group photos) and will be skipped during the search.\n\nClick Cancel to pick their face first, or OK to continue without them.",
+      toast_select_face_first: "Select a face first for: {names}",
+      probe_err_cloud_auth: "This cloud link is private or requires sign-in. Enable public link sharing ('Anyone with the link') or download the folder locally.",
+      btn_install_restart: "Install & restart",
+      update_installing: "Downloading… {pct}%",
+      update_restarting: "Installing & restarting…",
+      update_tauri_hint: "Automatically downloads and installs the update, then restarts Focal.",
+      update_install_failed: "Automatic update failed: {detail}",
+      btn_confirm_ok: "Confirm",
+      btn_restart_server: "Restart server",
+      restarting_server: "Restarting…",
+      server_reconnected: "Server reconnected!",
+      server_restart_manual_hint: "Relaunch Focal.app (or ./start.sh), then click Restart server.",
     },
   };
 
@@ -808,8 +858,12 @@
       const saved = localStorage.getItem("focal_lang") || localStorage.getItem("facefinder_lang");
       if (saved === "fr" || saved === "en") return saved;
     } catch {}
-    const nav = (navigator.language || "fr").toLowerCase();
-    return nav.startsWith("en") ? "en" : "fr";
+    const langs =
+      Array.isArray(navigator.languages) && navigator.languages.length
+        ? navigator.languages
+        : [navigator.language || "en"];
+    const primary = String(langs[0] || "en").toLowerCase();
+    return primary.startsWith("fr") ? "fr" : "en";
   }
 
   let currentLang = detectInitialLang();
