@@ -114,7 +114,7 @@ jobs:
       - name: Install Tauri CLI
         run: npm ci
 
-      - name: Resolve Tauri build arguments (signed vs unsigned)
+      - name: Resolve Tauri build arguments & release notes
         id: tauri_cfg
         shell: bash
         env:
@@ -127,6 +127,16 @@ jobs:
           fi
           echo "args=$EXTRA_ARGS" >> "$GITHUB_OUTPUT"
 
+          TAG_NOTES="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" 2>/dev/null || true)"
+          if [ -z "$TAG_NOTES" ]; then
+            TAG_NOTES="Download the installer for your OS below (macOS Apple Silicon with CoreML, macOS Intel, Windows with DirectML GPU, or Linux — no Python required)."
+          fi
+          {
+            echo "notes<<EOF_NOTES"
+            printf '%s\n' "$TAG_NOTES"
+            echo "EOF_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build Tauri app & publish GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -137,7 +147,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "Focal v__VERSION__"
-          releaseBody: "Download the installer for your OS below (macOS Apple Silicon with CoreML, macOS Intel, Windows with DirectML GPU, or Linux — no Python required)."
+          releaseBody: ${{ steps.tauri_cfg.outputs.notes }}
           releaseDraft: false
           prerelease: false
           args: ${{ steps.tauri_cfg.outputs.args }}

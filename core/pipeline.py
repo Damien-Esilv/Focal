@@ -31,6 +31,7 @@ from core.model_hub import (
 from core.pet_engine import COLLAR_DIM, pet_engine, resolve_pet_references
 from core.scraper import collect_local_images, download_images, extract_image_urls_with_session
 from core.storage import (
+    clear_event_cache,
     get_app_settings,
     get_event,
     get_event_embeddings_path,
@@ -38,11 +39,13 @@ from core.storage import (
     get_person,
     get_person_dir,
     get_person_ref_cache_path,
+    is_event_download_complete,
     load_event_results,
     now_iso,
     sanitize_folder_name,
     save_event_results,
     save_person_photos,
+    set_event_download_complete,
     update_event,
 )
 
@@ -633,6 +636,9 @@ class PipelineManager:
                     local_paths = collect_local_images(source)
                     photo_map = {p.name: p for p in local_paths}
                 else:
+                    if not is_event_download_complete(event["id"]):
+                        clear_event_cache(event["id"])
+                        raise ValueError("Le cache précédent était incomplet (téléchargement interrompu). Lancez une recherche complète.")
                     photos_dir = get_event_photos_dir(event["id"])
                     photo_map = {
                         p.name: p
@@ -717,25 +723,35 @@ class PipelineManager:
                         current=0,
                         total=len(urls),
                     )
+                    if not is_event_download_complete(event["id"]):
+                        clear_event_cache(event["id"])
+                    set_event_download_complete(event["id"], False)
                     photos_dir = get_event_photos_dir(event["id"])
-                    downloaded = download_images(
-                        urls,
-                        photos_dir,
-                        max_workers=engine.hardware["download_workers"],
-                        on_progress=lambda cur, tot, name: job.update(
-                            phase="download",
-                            message=f"Téléchargement HD : {cur}/{tot} ({name})",
-                            current=cur,
-                            total=tot,
-                        ),
-                        cancel_event=job.cancel_event,
-                        session=dl_session,
-                    )
+                    try:
+                        downloaded = download_images(
+                            urls,
+                            photos_dir,
+                            max_workers=engine.hardware["download_workers"],
+                            on_progress=lambda cur, tot, name: job.update(
+                                phase="download",
+                                message=f"Téléchargement HD : {cur}/{tot} ({name})",
+                                current=cur,
+                                total=tot,
+                            ),
+                            cancel_event=job.cancel_event,
+                            session=dl_session,
+                        )
+                    except Exception:
+                        clear_event_cache(event["id"])
+                        raise
                     if job.cancel_event.is_set():
-                        job.update(status="cancelled", message="Recherche annulée.")
+                        clear_event_cache(event["id"])
+                        job.update(status="cancelled", message="Recherche annulée (cache partiel nettoyé).")
                         return
                     if not downloaded:
+                        clear_event_cache(event["id"])
                         raise ValueError("Impossible de télécharger les photos depuis cette URL.")
+                    set_event_download_complete(event["id"], True)
                     photo_map = {p.name: p for p in downloaded}
 
                 # 2. Index faces & pets (cached incrementally)

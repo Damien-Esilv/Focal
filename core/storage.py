@@ -177,6 +177,90 @@ def save_event_results(event_id: str, results: dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def get_event_cache_state_path(event_id: str) -> Path:
+    return get_event_cache_dir(event_id) / ".cache_state.json"
+
+
+def set_event_download_complete(event_id: str, complete: bool) -> None:
+    """Persist whether an event's gallery download finished 100% cleanly."""
+    path = get_event_cache_state_path(event_id)
+    tmp_path = path.with_suffix(".tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump({"download_complete": bool(complete)}, f)
+    os.replace(tmp_path, path)
+
+
+def is_event_download_complete(event_id: str) -> bool:
+    """Return False if the event cache has an explicit incomplete/corrupt download marker."""
+    path = get_event_cache_state_path(event_id)
+    if not path.exists():
+        return True
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return bool(data.get("download_complete", False))
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return False
+
+
+def cleanup_incomplete_artifacts() -> dict[str, int]:
+    """
+    On startup, purge:
+      - stray *.tmp model downloads in MODELS_DIR / INSIGHTFACE_ROOT
+      - orphaned cache/<event_id>/ directories not linked to any event in state.json
+      - incomplete cache/<event_id>/ directories where download_complete is False
+      - stray *.part files inside otherwise complete photo caches
+    Complete caches (download_complete=True) are strictly preserved.
+    """
+    from core import config as cfg
+
+    stats = {"incomplete_caches_removed": 0, "orphan_caches_removed": 0, "temp_files_removed": 0}
+
+    # 1. Remove interrupted model download *.tmp files
+    for root in {cfg.MODELS_DIR, cfg.INSIGHTFACE_ROOT}:
+        if not root.exists():
+            continue
+        for tmp_f in list(root.rglob("*.tmp")):
+            if tmp_f.is_file():
+                try:
+                    tmp_f.unlink(missing_ok=True)
+                    stats["temp_files_removed"] += 1
+                except OSError:
+                    pass
+
+    # 2. Inspect event caches
+    if not CACHE_DIR.exists():
+        return stats
+
+    valid_event_ids = {ev.get("id") for ev in list_events() if isinstance(ev, dict) and ev.get("id")}
+    for child in list(CACHE_DIR.iterdir()):
+        if child.name == "_ort_cache":
+            continue
+        if child.is_dir():
+            if child.name not in valid_event_ids:
+                shutil.rmtree(child, ignore_errors=True)
+                stats["orphan_caches_removed"] += 1
+            elif not is_event_download_complete(child.name):
+                clear_event_cache(child.name)
+                stats["incomplete_caches_removed"] += 1
+            else:
+                photos_dir = child / "photos"
+                if photos_dir.exists():
+                    for part_f in list(photos_dir.glob("*.part")):
+                        try:
+                            part_f.unlink(missing_ok=True)
+                            stats["temp_files_removed"] += 1
+                        except OSError:
+                            pass
+        elif child.name.endswith((".tmp", ".part")):
+            try:
+                child.unlink(missing_ok=True)
+                stats["temp_files_removed"] += 1
+            except OSError:
+                pass
+
+    return stats
+
+
 def get_event_cache_stats(event_id: str) -> dict[str, Any]:
     cache_dir = CACHE_DIR / event_id
     photos_dir = cache_dir / "photos"

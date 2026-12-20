@@ -932,5 +932,72 @@ def test_probe_source_validates_without_creating_event(tmp_path):
     assert len(after) == len(before)
 
 
+def test_cleanup_incomplete_artifacts_preserves_complete_cache_and_purges_crashed(monkeypatch, tmp_path):
+    from core import config as cfg
+    from core import storage as storage_mod
+
+    state_file = tmp_path / "state.json"
+    cache_dir = tmp_path / "cache"
+    people_dir = tmp_path / "people"
+    results_dir = tmp_path / "results"
+    models_dir = tmp_path / "models"
+    insight_dir = models_dir / "insightface"
+    for d in (cache_dir, people_dir, results_dir, models_dir, insight_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(storage_mod, "STATE_FILE", state_file)
+    monkeypatch.setattr(storage_mod, "CACHE_DIR", cache_dir)
+    monkeypatch.setattr(storage_mod, "PEOPLE_DIR", people_dir)
+    monkeypatch.setattr(storage_mod, "RESULTS_DIR", results_dir)
+    monkeypatch.setattr(cfg, "MODELS_DIR", models_dir)
+    monkeypatch.setattr(cfg, "INSIGHTFACE_ROOT", insight_dir)
+
+    ev_ok = storage_mod.create_event({"name": "Complete Event", "source": "https://example.org/ok"})
+    ev_crashed = storage_mod.create_event({"name": "Crashed Event", "source": "https://example.org/crash"})
+
+    # 1. Complete event cache (user chose to keep cache) + stray .part
+    ok_photos = storage_mod.get_event_photos_dir(ev_ok["id"])
+    ok_jpg = ok_photos / "photo_1.jpg"
+    ok_jpg.write_bytes(b"complete-jpg")
+    stray_part = ok_photos / "photo_2.jpg.part"
+    stray_part.write_bytes(b"partial")
+    storage_mod.set_event_download_complete(ev_ok["id"], True)
+
+    # 2. Interrupted event cache (download_complete = False)
+    crashed_photos = storage_mod.get_event_photos_dir(ev_crashed["id"])
+    (crashed_photos / "half_1.jpg").write_bytes(b"half")
+    storage_mod.set_event_download_complete(ev_crashed["id"], False)
+
+    # 3. Orphan event cache (not in state.json)
+    orphan_dir = cache_dir / "evt_deleted_orphan"
+    (orphan_dir / "photos").mkdir(parents=True, exist_ok=True)
+    (orphan_dir / "photos" / "ghost.jpg").write_bytes(b"ghost")
+
+    # 4. _ort_cache (must be preserved) + interrupted model .tmp (must be deleted)
+    ort_cache = cache_dir / "_ort_cache"
+    ort_cache.mkdir(parents=True, exist_ok=True)
+    (ort_cache / "coreml.bin").write_bytes(b"ort")
+    model_tmp = insight_dir / "buffalo_l.zip.tmp"
+    model_tmp.write_bytes(b"partial-zip")
+
+    stats = storage_mod.cleanup_incomplete_artifacts()
+
+    assert stats["incomplete_caches_removed"] == 1
+    assert stats["orphan_caches_removed"] == 1
+    assert stats["temp_files_removed"] == 2
+
+    # Complete cache kept intact (except stray .part)
+    assert ok_jpg.exists()
+    assert not stray_part.exists()
+    assert storage_mod.is_event_download_complete(ev_ok["id"]) is True
+
+    # Interrupted & orphan caches wiped cleanly
+    assert not (cache_dir / ev_crashed["id"]).exists()
+    assert not orphan_dir.exists()
+    assert not model_tmp.exists()
+    assert (ort_cache / "coreml.bin").exists()
+
+
+
 
 

@@ -21,7 +21,7 @@ from core.logging_utils import configure_runtime_logging, get_server_log_path
 from core.model_hub import model_manager
 from core.pet_engine import pet_engine
 from core.pipeline import pipeline
-from core.storage import clear_all_caches, get_app_settings
+from core.storage import cleanup_incomplete_artifacts, clear_all_caches, get_app_settings
 from core.updater import check_for_updates
 from routes.events import router as events_router
 from routes.models import router as models_router
@@ -30,6 +30,12 @@ from routes.people import share_group_photos_with_other_people as _share_group_p
 from routes.results import router as results_router
 
 _logger = configure_runtime_logging()
+try:
+    _startup_cleanup = cleanup_incomplete_artifacts()
+    if any(_startup_cleanup.values()):
+        _logger.info("Startup cleanup: %s", _startup_cleanup)
+except Exception:
+    pass
 
 app = FastAPI(title=f"{APP_NAME} (Local)", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
