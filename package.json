@@ -1,6 +1,6 @@
 {
   "name": "focal-desktop",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "scripts": {
     "build:sidecar": "python3 scripts/build_sidecar.py",

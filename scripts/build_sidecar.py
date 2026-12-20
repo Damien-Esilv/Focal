@@ -53,6 +53,8 @@ def build_sidecar() -> Path:
         "--add-data",
         f"{PROJECT_ROOT / 'static'}{sep}static",
         *asset_args,
+        "--collect-all",
+        "onnxruntime",
         "--hidden-import",
         "app",
         "--hidden-import",

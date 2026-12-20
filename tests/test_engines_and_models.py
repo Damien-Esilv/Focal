@@ -328,8 +328,8 @@ def test_face_engine_allowed_modules_fallback_and_batching(monkeypatch, tmp_path
     assert fe.status["active_provider"] == "DmlExecutionProvider"
     assert fe.status["active_label"] == "DirectML GPU"
 
-    # Batched ArcFace path on non-CoreML backend when >=2 faces detected
-    fe._active_provider = "DmlExecutionProvider"
+    # Batched ArcFace path on dynamic-batch-capable backend (e.g. CUDA/CPU) when >=2 faces detected
+    fe._active_provider = "CUDAExecutionProvider"
     kpss = np.array(
         [
             [[30, 30], [70, 30], [50, 50], [35, 70], [65, 70]],
@@ -694,3 +694,52 @@ def test_model_activation_requires_install_and_buffalo_size(tmp_path: Path, monk
     r_ok = client.put("/api/settings", json={"pet_reid_variant": "small"})
     assert r_ok.status_code == 200
     assert r_ok.json()["pet_reid_variant"] == "small"
+
+
+def test_directml_skips_dynamic_batching_and_falls_back_to_cpu_on_runtime_error(monkeypatch):
+    import numpy as np
+
+    from core.face_engine import FaceEngine
+
+    eng = FaceEngine()
+    eng._active_provider = "DmlExecutionProvider"
+
+    called = {"get_feat": 0, "dml_get": 0, "cpu_get": 0}
+
+    class _FakeRec:
+        input_size = (112, 112)
+
+        def get_feat(self, _crops):
+            called["get_feat"] += 1
+            raise AssertionError("DirectML must not call batched get_feat(crops)")
+
+    class _FakeDet:
+        def detect(self, _bgr, **_kw):
+            raise AssertionError("DirectML must route through sequential app.get(bgr)")
+
+    class _FakeDmlApp:
+        det_model = _FakeDet()
+        models = {"recognition": _FakeRec()}
+
+        def get(self, _bgr):
+            called["dml_get"] += 1
+            raise UnicodeDecodeError("utf-8", b"\xe8", 0, 1, "invalid continuation byte")
+
+    class _FakeCpuApp:
+        def get(self, _bgr):
+            called["cpu_get"] += 1
+            return ["ok_face"]
+
+    def _fake_ensure_loaded():
+        eng._active_provider = "CPUExecutionProvider"
+        eng._app = _FakeCpuApp()
+        return eng._app
+
+    monkeypatch.setattr(eng, "ensure_loaded", _fake_ensure_loaded)
+    res = eng._detect_and_embed(_FakeDmlApp(), np.zeros((64, 64, 3), dtype=np.uint8))
+
+    assert res == ["ok_face"]
+    assert called["get_feat"] == 0
+    assert called["dml_get"] == 1
+    assert called["cpu_get"] == 1
+    assert eng._active_provider == "CPUExecutionProvider"

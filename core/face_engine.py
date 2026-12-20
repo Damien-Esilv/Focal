@@ -160,6 +160,15 @@ class FaceEngine:
                         )
                         app.prepare(ctx_id=ctx_id, det_size=self.det_size)
                         app.get(dummy)
+                        # Also warm up ArcFace recognition model (dummy black image has 0 faces,
+                        # so without this a broken GPU provider only fails on the first real photo)
+                        models_dict = getattr(app, "models", None)
+                        rec_m = models_dict.get("recognition") if isinstance(models_dict, dict) else None
+                        if rec_m is not None and hasattr(rec_m, "get_feat"):
+                            in_sz = getattr(rec_m, "input_size", (112, 112))
+                            h_in = int(in_sz[1]) if isinstance(in_sz, (tuple, list)) and len(in_sz) >= 2 else 112
+                            w_in = int(in_sz[0]) if isinstance(in_sz, (tuple, list)) and len(in_sz) >= 1 else 112
+                            rec_m.get_feat([np.zeros((h_in, w_in, 3), dtype=np.uint8)])
 
                         bound_provider = self._inspect_bound_provider(app) or cand
                         # If ORT silently downgraded an accelerator to CPU and more accelerators remain, keep trying
@@ -227,19 +236,21 @@ class FaceEngine:
         models = getattr(app, "models", None)
         rec_model = models.get("recognition") if isinstance(models, dict) else None
 
+        # CoreML and DirectML fail on dynamic batching (N > 1) in w600k_r50.onnx;
+        # run sequential per-face inference on those providers.
         if (
             det_model is None
             or rec_model is None
-            or self._active_provider == "CoreMLExecutionProvider"
+            or self._active_provider in ("CoreMLExecutionProvider", "DmlExecutionProvider")
             or not hasattr(rec_model, "get_feat")
         ):
-            return app.get(bgr)
+            return self._run_with_cpu_fallback(app, bgr)
 
         bboxes, kpss = det_model.detect(bgr, max_num=0, metric="default")
         if bboxes is None or bboxes.shape[0] == 0:
             return []
         if bboxes.shape[0] == 1 or kpss is None:
-            return app.get(bgr)
+            return self._run_with_cpu_fallback(app, bgr)
 
         from insightface.app.common import Face
         from insightface.utils import face_align
@@ -248,13 +259,29 @@ class FaceEngine:
             face_align.norm_crop(bgr, landmark=kpss[i], image_size=rec_model.input_size[0])
             for i in range(bboxes.shape[0])
         ]
-        feats = rec_model.get_feat(crops)
+        try:
+            feats = rec_model.get_feat(crops)
+        except Exception:
+            return self._run_with_cpu_fallback(app, bgr)
         results: list[Any] = []
         for i in range(bboxes.shape[0]):
             face = Face(bbox=bboxes[i, 0:4], kps=kpss[i], det_score=bboxes[i, 4])
             face.embedding = np.asarray(feats[i], dtype=np.float32).flatten()
             results.append(face)
         return results
+
+    def _run_with_cpu_fallback(self, app: Any, bgr: np.ndarray) -> list[Any]:
+        """Run app.get(bgr); if a GPU/NPU provider fails at runtime, hot-switch to CPU once."""
+        try:
+            return app.get(bgr)
+        except Exception:
+            if self._active_provider == "CPUExecutionProvider":
+                raise
+            with self._lock:
+                self._app = None
+                self._hardware = {**self._hardware, "providers": ["CPUExecutionProvider"]}
+            cpu_app = self.ensure_loaded()
+            return cpu_app.get(bgr)
 
     def _extract_faces_from_bgr(self, app, bgr: np.ndarray | None) -> list[dict[str, Any]]:
         if bgr is None:
