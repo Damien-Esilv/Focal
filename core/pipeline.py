@@ -473,7 +473,9 @@ class JobState:
         self.force_reindex = force_reindex
         self.status = "running"  # running | completed | cancelled | error
         self.phase = "init"  # scrape | download | index | match | export | done
-        self.message = "Initialisation…"
+        self.message = "Initializing…"
+        self.message_key = "job_msg_init"
+        self.message_params: dict[str, Any] = {}
         self.current = 0
         self.total = 0
         self.error: str | None = None
@@ -490,6 +492,8 @@ class JobState:
             "status": self.status,
             "phase": self.phase,
             "message": self.message,
+            "message_key": self.message_key,
+            "message_params": dict(self.message_params),
             "current": self.current,
             "total": self.total,
             "error": self.error,
@@ -501,6 +505,8 @@ class JobState:
         status: str | None = None,
         phase: str | None = None,
         message: str | None = None,
+        message_key: str | None = None,
+        message_params: dict[str, Any] | None = None,
         current: int | None = None,
         total: int | None = None,
         error: str | None = None,
@@ -512,6 +518,11 @@ class JobState:
                 self.phase = phase
             if message is not None:
                 self.message = message
+            if message_key is not None:
+                self.message_key = message_key
+                self.message_params = dict(message_params or {})
+            elif message_params is not None:
+                self.message_params = dict(message_params)
             if current is not None:
                 self.current = current
             if total is not None:
@@ -561,7 +572,7 @@ class PipelineManager:
         if not job or job.status != "running":
             return False
         job.cancel_event.set()
-        job.update(message="Annulation en cours…")
+        job.update(message="Cancelling…", message_key="job_msg_cancelling")
         return True
 
     def start_job(self, event_id: str, mode: str = "full", force_reindex: bool = False) -> JobState:
@@ -610,12 +621,24 @@ class PipelineManager:
                 if not is_model_installed(reid_id):
                     needed_models.append(reid_id)
             if needed_models:
-                job.update(phase="index", message="Téléchargement des modèles IA requis…", current=0, total=100)
+                job.update(
+                    phase="index",
+                    message="Downloading required AI models…",
+                    message_key="job_msg_dl_models_start",
+                    current=0,
+                    total=100,
+                )
                 model_manager.ensure_models_blocking(
                     needed_models,
                     on_progress=lambda snap: job.update(
                         phase="index",
-                        message=f"Téléchargement modèles IA : {snap['overall_percent']:.0f} % ({snap['downloaded_mb']}/{snap['total_mb']} Mo)",
+                        message=f"Downloading AI models: {snap['overall_percent']:.0f}% ({snap['downloaded_mb']}/{snap['total_mb']} MB)",
+                        message_key="job_msg_dl_models_progress",
+                        message_params={
+                            "pct": f"{snap['overall_percent']:.0f}",
+                            "dl": snap["downloaded_mb"],
+                            "tot": snap["total_mb"],
+                        },
                         current=int(snap["overall_percent"]),
                         total=100,
                     ),
@@ -665,7 +688,8 @@ class PipelineManager:
                     photo_list = list(photo_map.values())
                     job.update(
                         phase="index",
-                        message="Analyse IA depuis les photos en cache…",
+                        message="Running AI analysis from cached photos…",
+                        message_key="job_msg_index_cache",
                         current=0,
                         total=len(photo_list),
                     )
@@ -678,14 +702,20 @@ class PipelineManager:
                         force_reindex=bool(job.force_reindex or needs_bbox_refresh),
                         on_progress=lambda cur, tot, name: job.update(
                             phase="index",
-                            message=f"Analyse IA : {cur}/{tot} ({name})",
+                            message=f"AI analysis: {cur}/{tot} ({name})",
+                            message_key="job_msg_index_progress",
+                            message_params={"cur": cur, "tot": tot, "name": name},
                             current=cur,
                             total=tot,
                         ),
                         cancel_event=job.cancel_event,
                     )
                     if job.cancel_event.is_set():
-                        job.update(status="cancelled", message="Recherche annulée (cache sauvegardé).")
+                        job.update(
+                            status="cancelled",
+                            message="Search cancelled (cache saved).",
+                            message_key="job_msg_cancelled_cache",
+                        )
                         return
                 if not index_data or not photo_map:
                     raise ValueError("Aucun cache disponible pour cet événement. Lancez d'abord une recherche complète.")
@@ -694,7 +724,13 @@ class PipelineManager:
                     raise ValueError("Veuillez renseigner l'URL du site ou le dossier source.")
 
                 if source_type == "folder":
-                    job.update(phase="scrape", message="Lecture du dossier local…", current=0, total=0)
+                    job.update(
+                        phase="scrape",
+                        message="Reading local folder…",
+                        message_key="job_msg_read_folder",
+                        current=0,
+                        total=0,
+                    )
                     local_paths = collect_local_images(source)
                     if not local_paths:
                         raise ValueError("Aucune photo trouvée dans le dossier source.")
@@ -704,7 +740,13 @@ class PipelineManager:
                     selected_subs = event.get("selected_subgalleries")
                     if known_subs and isinstance(selected_subs, list) and len(selected_subs) == 0:
                         raise ValueError("Aucune sous-galerie sélectionnée.")
-                    job.update(phase="scrape", message="Extraction des liens photos haute qualité…", current=0, total=0)
+                    job.update(
+                        phase="scrape",
+                        message="Extracting full-resolution photo links…",
+                        message_key="job_msg_scrape_links",
+                        current=0,
+                        total=0,
+                    )
                     urls, dl_session = extract_image_urls_with_session(
                         source,
                         access_code=event.get("access_code") or None,
@@ -714,12 +756,14 @@ class PipelineManager:
                     if not urls:
                         raise ValueError("Aucune photo haute qualité trouvée sur cette page.")
                     if job.cancel_event.is_set():
-                        job.update(status="cancelled", message="Recherche annulée.")
+                        job.update(status="cancelled", message="Search cancelled.", message_key="job_msg_cancelled")
                         return
 
                     job.update(
                         phase="download",
-                        message=f"Téléchargement haute qualité ({len(urls)} photos)…",
+                        message=f"Downloading full-resolution photos ({len(urls)} photos)…",
+                        message_key="job_msg_dl_start",
+                        message_params={"total": len(urls)},
                         current=0,
                         total=len(urls),
                     )
@@ -734,7 +778,9 @@ class PipelineManager:
                             max_workers=engine.hardware["download_workers"],
                             on_progress=lambda cur, tot, name: job.update(
                                 phase="download",
-                                message=f"Téléchargement HD : {cur}/{tot} ({name})",
+                                message=f"HD download: {cur}/{tot} ({name})",
+                                message_key="job_msg_dl_progress",
+                                message_params={"cur": cur, "tot": tot, "name": name},
                                 current=cur,
                                 total=tot,
                             ),
@@ -746,7 +792,11 @@ class PipelineManager:
                         raise
                     if job.cancel_event.is_set():
                         clear_event_cache(event["id"])
-                        job.update(status="cancelled", message="Recherche annulée (cache partiel nettoyé).")
+                        job.update(
+                            status="cancelled",
+                            message="Search cancelled (partial cache cleared).",
+                            message_key="job_msg_cancelled_clean",
+                        )
                         return
                     if not downloaded:
                         clear_event_cache(event["id"])
@@ -758,7 +808,8 @@ class PipelineManager:
                 photo_list = list(photo_map.values())
                 job.update(
                     phase="index",
-                    message="Chargement des modèles IA locaux…",
+                    message="Loading local AI models…",
+                    message_key="job_msg_load_models",
                     current=0,
                     total=len(photo_list),
                 )
@@ -770,18 +821,30 @@ class PipelineManager:
                     pet_variant=pet_variant,
                     on_progress=lambda cur, tot, name: job.update(
                         phase="index",
-                        message=f"Analyse IA : {cur}/{tot} ({name})",
+                        message=f"AI analysis: {cur}/{tot} ({name})",
+                        message_key="job_msg_index_progress",
+                        message_params={"cur": cur, "tot": tot, "name": name},
                         current=cur,
                         total=tot,
                     ),
                     cancel_event=job.cancel_event,
                 )
                 if job.cancel_event.is_set():
-                    job.update(status="cancelled", message="Recherche annulée (cache sauvegardé).")
+                    job.update(
+                        status="cancelled",
+                        message="Search cancelled (cache saved).",
+                        message_key="job_msg_cancelled_cache",
+                    )
                     return
 
             # 3. Encode references & match (humans first -> enables owner context for pets)
-            job.update(phase="match", message="Encodage des références et comparaison…", current=0, total=len(people))
+            job.update(
+                phase="match",
+                message="Encoding references and matching faces…",
+                message_key="job_msg_match",
+                current=0,
+                total=len(people),
+            )
             people_vectors: dict[str, list] = {}
             pet_refs: dict[str, dict[str, Any]] = {}
             person_names: dict[str, str] = {}
@@ -880,6 +943,8 @@ class PipelineManager:
                 on_progress=lambda cur, tot, msg: job.update(
                     phase="export",
                     message=msg,
+                    message_key="job_msg_export_progress",
+                    message_params={"detail": msg},
                     current=cur,
                     total=tot,
                 ),
@@ -887,7 +952,7 @@ class PipelineManager:
             )
 
             if job.cancel_event.is_set():
-                job.update(status="cancelled", message="Export annulé.")
+                job.update(status="cancelled", message="Export cancelled.", message_key="job_msg_export_cancelled")
                 return
 
             save_event_results(event["id"], results)
@@ -897,12 +962,20 @@ class PipelineManager:
             job.update(
                 status="completed",
                 phase="done",
-                message=f"Terminé : {total_hits} correspondance(s) exportée(s).",
+                message=f"Done: {total_hits} match(es) exported.",
+                message_key="job_msg_done",
+                message_params={"hits": total_hits},
                 current=1,
                 total=1,
             )
         except Exception as exc:
-            job.update(status="error", error=str(exc), message=f"Erreur : {exc}")
+            job.update(
+                status="error",
+                error=str(exc),
+                message=f"Error: {exc}",
+                message_key="job_msg_error",
+                message_params={"detail": str(exc)},
+            )
         finally:
             with self._lock:
                 if self._active_job_id == job.job_id:
@@ -1192,7 +1265,7 @@ def export_matches(
         with progress_lock:
             done_ops += 1
             if on_progress:
-                on_progress(done_ops, max(total_ops, 1), f"Export {person_name} : {fname}")
+                on_progress(done_ops, max(total_ops, 1), f"{person_name} — {fname}")
 
         return match_entry, {
             "gps_status": meta["gps_status"],

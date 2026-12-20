@@ -967,6 +967,18 @@ def collect_local_images(folder_path: str) -> list[Path]:
     return images
 
 
+_WP_SCALED_RE = re.compile(r"-scaled(?=\.(?:jpe?g|png|webp)$)", re.I)
+_WP_DIM_SUFFIX_RE = re.compile(r"-\d{2,4}x\d{2,4}(?=\.(?:jpe?g|png|webp)$)", re.I)
+_SHOPIFY_SIZE_RE = re.compile(r"_(?:\d+x\d*|small|medium|large|grande|master)(?=\.(?:jpe?g|png|webp)$)", re.I)
+_CLOUDINARY_TRANSFORM_RE = re.compile(
+    r"(/image/upload/)(?:[a-z]{1,3}_[^/]+(?:,[a-z]{1,3}_[^/]+)*/)+(v\d+/)?",
+    re.I,
+)
+_GDRIVE_LH3_ID_RE = re.compile(r"^https://lh3\.googleusercontent\.com/d/([A-Za-z0-9_-]{10,})(?:=.*)?$")
+_GPHOTOS_SUFFIX_RE = re.compile(r"(https://lh3\.googleusercontent\.com/(?:pw/|p/)?[A-Za-z0-9_-]{20,})(?:=[^/?#]+)?$")
+_STRIP_CDN_PARAMS = {"w", "h", "width", "height", "resize", "fit", "quality", "q", "strip", "auto", "dpr", "crop"}
+
+
 def _safe_filename_from_url(url: str, used_names: dict[str, str]) -> str:
     parsed = urlparse(url)
     hint_name = ""
@@ -979,6 +991,9 @@ def _safe_filename_from_url(url: str, used_names: dict[str, str]) -> str:
     ext = Path(cleaned).suffix.lower()
     if ext not in IMAGE_EXTS:
         cleaned += ".jpg"
+    # Strip WordPress resize aliases (-scaled, -1024x768) to preserve original camera filenames
+    cleaned = _WP_SCALED_RE.sub("", cleaned)
+    cleaned = _WP_DIM_SUFFIX_RE.sub("", cleaned)
 
     if cleaned in used_names and used_names[cleaned] != url:
         short = hashlib.sha1(url.encode("utf-8")).hexdigest()[:6]
@@ -987,18 +1002,6 @@ def _safe_filename_from_url(url: str, used_names: dict[str, str]) -> str:
         cleaned = f"{stem}_{short}{suffix}"
     used_names[cleaned] = url
     return cleaned
-
-
-_WP_SCALED_RE = re.compile(r"-scaled(?=\.(?:jpe?g|png|webp)$)", re.I)
-_WP_DIM_SUFFIX_RE = re.compile(r"-\d{2,4}x\d{2,4}(?=\.(?:jpe?g|png|webp)$)", re.I)
-_SHOPIFY_SIZE_RE = re.compile(r"_(?:\d+x\d*|small|medium|large|grande|master)(?=\.(?:jpe?g|png|webp)$)", re.I)
-_CLOUDINARY_TRANSFORM_RE = re.compile(
-    r"(/image/upload/)(?:[a-z]{1,3}_[^/]+(?:,[a-z]{1,3}_[^/]+)*/)+(v\d+/)?",
-    re.I,
-)
-_GDRIVE_LH3_ID_RE = re.compile(r"^https://lh3\.googleusercontent\.com/d/([A-Za-z0-9_-]{10,})(?:=.*)?$")
-_GPHOTOS_SUFFIX_RE = re.compile(r"(https://lh3\.googleusercontent\.com/(?:pw/|p/)?[A-Za-z0-9_-]{20,})(?:=[^/?#]+)?$")
-_STRIP_CDN_PARAMS = {"w", "h", "width", "height", "resize", "fit", "quality", "q", "strip", "auto", "dpr", "crop"}
 
 
 def get_original_url_candidates(url: str) -> list[str]:

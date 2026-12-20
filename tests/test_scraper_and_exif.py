@@ -836,9 +836,13 @@ def test_original_url_upgrades_and_download_fallback(tmp_path: Path):
         max_workers=1,
         session=sess,
     )
+    from core.scraper import _safe_filename_from_url
+
+    assert _safe_filename_from_url("https://poletech.fr/wp-content/uploads/2026/11/PTR_0007-1-scaled.jpg", {}) == "PTR_0007-1.jpg"
+    assert _safe_filename_from_url("https://example.org/IMG_0042-1024x768.jpg", {}) == "IMG_0042.jpg"
     by_name = {p.name: p.read_bytes() for p in out}
-    assert by_name["PTR_0007-1-scaled.jpg"] == b"\xff\xd8\xff\xe1ORIGINAL_WITH_EXIF"
-    assert by_name["MISSING_ORIG-scaled.jpg"] == b"\xff\xd8\xff\xe0SCALED_FALLBACK"
+    assert by_name["PTR_0007-1.jpg"] == b"\xff\xd8\xff\xe1ORIGINAL_WITH_EXIF"
+    assert by_name["MISSING_ORIG.jpg"] == b"\xff\xd8\xff\xe0SCALED_FALLBACK"
     assert by_name["drive_shot.jpg"] == b"\xff\xd8\xff\xe0DRIVE_LH3_FALLBACK"
 
 

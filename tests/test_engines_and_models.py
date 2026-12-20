@@ -697,32 +697,66 @@ def test_model_activation_requires_install_and_buffalo_size(tmp_path: Path, monk
 
 
 def test_directml_skips_dynamic_batching_and_falls_back_to_cpu_on_runtime_error(monkeypatch):
+    import sys
+    import types
     import numpy as np
 
     from core.face_engine import FaceEngine
 
+    class _FakeFace(dict):
+        def __init__(self, bbox=None, kps=None, det_score=0.0):
+            super().__init__(bbox=bbox, kps=kps, det_score=det_score)
+            self.bbox = bbox
+            self.kps = kps
+            self.det_score = det_score
+            self.embedding = None
+
+    fake_common = types.ModuleType("insightface.app.common")
+    fake_common.Face = _FakeFace
+    fake_align = types.ModuleType("insightface.utils.face_align")
+    fake_align.norm_crop = lambda bgr, landmark, image_size=112: np.zeros((image_size, image_size, 3), dtype=np.uint8)
+    fake_utils = types.ModuleType("insightface.utils")
+    fake_utils.face_align = fake_align
+    fake_app_mod = types.ModuleType("insightface.app")
+    fake_app_mod.common = fake_common
+    fake_pkg = types.ModuleType("insightface")
+    fake_pkg.app = fake_app_mod
+    fake_pkg.utils = fake_utils
+    for k, v in {
+        "insightface": fake_pkg,
+        "insightface.app": fake_app_mod,
+        "insightface.app.common": fake_common,
+        "insightface.utils": fake_utils,
+        "insightface.utils.face_align": fake_align,
+    }.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
     eng = FaceEngine()
     eng._active_provider = "DmlExecutionProvider"
 
-    called = {"get_feat": 0, "dml_get": 0, "cpu_get": 0}
+    batch_sizes: list[int] = []
+    called = {"det": 0, "cpu_get": 0}
+    bboxes2 = np.array([[10, 10, 50, 50, 0.98], [60, 10, 100, 50, 0.96]], dtype=np.float32)
+    kpss2 = np.zeros((2, 5, 2), dtype=np.float32)
 
     class _FakeRec:
         input_size = (112, 112)
 
-        def get_feat(self, _crops):
-            called["get_feat"] += 1
-            raise AssertionError("DirectML must not call batched get_feat(crops)")
+        def get_feat(self, crops):
+            batch_sizes.append(len(crops))
+            assert len(crops) == 1, "DirectML must never call batched get_feat with N > 1"
+            raise UnicodeDecodeError("utf-8", b"\xe8", 0, 1, "invalid continuation byte")
 
     class _FakeDet:
         def detect(self, _bgr, **_kw):
-            raise AssertionError("DirectML must route through sequential app.get(bgr)")
+            called["det"] += 1
+            return bboxes2, kpss2
 
     class _FakeDmlApp:
         det_model = _FakeDet()
         models = {"recognition": _FakeRec()}
 
         def get(self, _bgr):
-            called["dml_get"] += 1
             raise UnicodeDecodeError("utf-8", b"\xe8", 0, 1, "invalid continuation byte")
 
     class _FakeCpuApp:
@@ -739,7 +773,36 @@ def test_directml_skips_dynamic_batching_and_falls_back_to_cpu_on_runtime_error(
     res = eng._detect_and_embed(_FakeDmlApp(), np.zeros((64, 64, 3), dtype=np.uint8))
 
     assert res == ["ok_face"]
-    assert called["get_feat"] == 0
-    assert called["dml_get"] == 1
+    assert batch_sizes == [1]
+    assert called["det"] == 1
     assert called["cpu_get"] == 1
     assert eng._active_provider == "CPUExecutionProvider"
+
+    # Solo (1-face) photo must invoke det_model.detect strictly ONCE (no double detection via app.get)
+    solo_calls = {"det": 0, "get_feat": 0, "app_get": 0}
+    bboxes1 = np.array([[10, 10, 50, 50, 0.99]], dtype=np.float32)
+    kpss1 = np.zeros((1, 5, 2), dtype=np.float32)
+
+    class _SoloDet:
+        def detect(self, _bgr, **_kw):
+            solo_calls["det"] += 1
+            return bboxes1, kpss1
+
+    class _SoloRec:
+        input_size = (112, 112)
+
+        def get_feat(self, crops):
+            solo_calls["get_feat"] += 1
+            return np.ones((len(crops), 512), dtype=np.float32)
+
+    class _SoloApp:
+        det_model = _SoloDet()
+        models = {"recognition": _SoloRec()}
+
+        def get(self, _bgr):
+            solo_calls["app_get"] += 1
+            return []
+
+    solo_faces = eng._detect_and_embed(_SoloApp(), np.zeros((64, 64, 3), dtype=np.uint8))
+    assert len(solo_faces) == 1
+    assert solo_calls == {"det": 1, "get_feat": 1, "app_get": 0}

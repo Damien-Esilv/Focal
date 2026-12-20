@@ -60,7 +60,7 @@
       row.innerHTML = `
         <div class="model-dl-row-top">
           <span>${window.FFComponents.escapeHtml(meta.name)}</span>
-          <span>${Number(it.downloaded_mb || 0).toFixed(1)} / ${Number(it.total_mb || 0).toFixed(1)} Mo</span>
+          <span>${Number(it.downloaded_mb || 0).toFixed(1)} / ${Number(it.total_mb || 0).toFixed(1)} ${window.FFComponents.escapeHtml(t("unit_mb"))}</span>
         </div>
         <div class="model-progress-track">
           <div class="model-progress-fill" style="width: ${Math.max(0, Math.min(100, Number(it.percent || 0)))}%"></div>
@@ -208,7 +208,7 @@
       : m.installed
         ? t("model_status_installed", { mb: Number(m.disk_mb || m.estimated_mb).toFixed(1) })
         : t("model_status_missing");
-    const sizeText = `~${Number(m.estimated_mb).toFixed(0)} Mo`;
+    const sizeText = `~${Number(m.estimated_mb).toFixed(0)} ${t("unit_mb")}`;
 
     const card = document.createElement("div");
     card.className = "model-item-card" + (m.installed && isActiveVar ? " is-active-variant" : "");

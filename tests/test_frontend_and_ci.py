@@ -367,3 +367,41 @@ def test_tauri_custom_commands_allowed_in_acl_and_sidecar_stopped_before_install
         "terminate_sidecar must run in on_download_finish before Windows installer overwrites focal-server.exe"
     )
 
+
+def test_pipeline_job_messages_use_valid_i18n_keys():
+    """Every user-visible job.update(message=...) in core/pipeline.py must provide an i18n message_key in FR and EN."""
+    import ast
+
+    pipeline_src = (PROJECT_ROOT / "core" / "pipeline.py").read_text(encoding="utf-8")
+    i18n_js = (PROJECT_ROOT / "static" / "js" / "i18n.js").read_text(encoding="utf-8")
+    fr_part = i18n_js.split("fr: {", 1)[1].split("en: {", 1)[0]
+    en_part = i18n_js.split("en: {", 1)[1]
+    fr_keys = set(re.findall(r"^\s*([a-zA-Z0-9_]+)\s*:", fr_part, re.M))
+    en_keys = set(re.findall(r"^\s*([a-zA-Z0-9_]+)\s*:", en_part, re.M))
+
+    tree = ast.parse(pipeline_src)
+    found_keys: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "update"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "job"
+        ):
+            kw = {k.arg: k.value for k in node.keywords if k.arg}
+            if "message" in kw:
+                assert "message_key" in kw, f"job.update(message=...) at line {node.lineno} is missing message_key"
+                val = kw["message_key"]
+                assert isinstance(val, ast.Constant) and isinstance(val.value, str), (
+                    f"job.update(message_key=...) at line {node.lineno} must be a string literal"
+                )
+                found_keys.add(val.value)
+
+    assert found_keys, "Expected at least one message_key in core/pipeline.py"
+    missing_fr = found_keys - fr_keys
+    missing_en = found_keys - en_keys
+    assert not missing_fr, f"Pipeline message_key missing in i18n.js fr: {sorted(missing_fr)}"
+    assert not missing_en, f"Pipeline message_key missing in i18n.js en: {sorted(missing_en)}"
+
+

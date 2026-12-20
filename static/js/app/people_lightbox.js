@@ -173,10 +173,26 @@
 
   async function uploadPersonPhotos(personId, fileList) {
     const fd = new FormData();
+    const fileCount = fileList ? fileList.length : 0;
     for (const f of fileList) fd.append("files", f);
-    showToast(t("toast_analyzing_refs"));
+    const startedAt = Date.now();
+    showToast(t("toast_analyzing_refs_count", { count: Math.max(1, fileCount) }), false, {
+      persistent: true,
+      loading: true,
+    });
+    const progressTimer = setInterval(() => {
+      const sec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      if (sec >= 3) {
+        showToast(
+          t("toast_analyzing_refs_elapsed", { count: Math.max(1, fileCount), sec }),
+          false,
+          { persistent: true, loading: true }
+        );
+      }
+    }, 1000);
     try {
       const res = await api(`/api/people/${personId}/photos`, { method: "POST", body: fd });
+      clearInterval(progressTimer);
       const added = res.added || [];
       const validAdded = added.filter((r) => r.valid).length;
       const needsConfirmAdded = added.filter((r) => r.needs_confirmation).length;
@@ -213,8 +229,11 @@
       }
       return { showedWarning, validAdded, needsConfirmAdded };
     } catch (err) {
+      clearInterval(progressTimer);
       showToast(err.message, true);
       return { showedWarning: true, validAdded: 0, needsConfirmAdded: 0 };
+    } finally {
+      clearInterval(progressTimer);
     }
   }
 

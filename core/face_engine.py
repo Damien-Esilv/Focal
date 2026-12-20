@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import os
 import threading
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -179,6 +180,19 @@ class FaceEngine:
                         ):
                             continue
 
+                        # On Windows integrated GPUs (e.g. Intel Iris Plus / UHD), DirectML sequential
+                        # per-face dispatch can be 3-6x slower than AVX-512/AVX2 CPU with batched ArcFace.
+                        # Run a ~0.4s micro-benchmark to keep DirectML on fast dGPUs and pick CPU on slow iGPUs.
+                        if (
+                            bound_provider == "DmlExecutionProvider"
+                            and os.environ.get("FOCAL_OFFLINE_TESTS") != "1"
+                            and getattr(FaceAnalysis, "__module__", "").startswith("insightface")
+                        ):
+                            faster_cpu = self._pick_faster_cpu_over_dml(FaceAnalysis, app)
+                            if faster_cpu is not None:
+                                app = faster_cpu
+                                bound_provider = "CPUExecutionProvider"
+
                         self._active_provider = bound_provider
                         self._active_label = provider_label(bound_provider)
                         self._app = app
@@ -198,24 +212,76 @@ class FaceEngine:
             finally:
                 self._loading = False
 
+    def _pick_faster_cpu_over_dml(self, face_analysis_cls: Any, dml_app: Any) -> Any | None:
+        """Benchmark DirectML vs tuned CPU MLAS (with batched ArcFace); return CPU app if faster."""
+        try:
+            dml_det = getattr(dml_app, "det_model", None)
+            dml_models = getattr(dml_app, "models", None)
+            dml_rec = dml_models.get("recognition") if isinstance(dml_models, dict) else None
+            if dml_det is None or dml_rec is None or not hasattr(dml_rec, "get_feat"):
+                return None
+
+            bench_img = np.zeros((480, 640, 3), dtype=np.uint8)
+            bench_crops = [np.zeros((112, 112, 3), dtype=np.uint8) for _ in range(4)]
+
+            t0 = time.perf_counter()
+            dml_det.detect(bench_img, max_num=0, metric="default")
+            for c in bench_crops:
+                dml_rec.get_feat([c])
+            t_dml = time.perf_counter() - t0
+
+            cpu_sess = build_session_options("CPUExecutionProvider", self._hardware)
+            cpu_prov_opts = [get_provider_options("CPUExecutionProvider")]
+            cpu_app = self._build_face_analysis(
+                face_analysis_cls,
+                self.model_name,
+                ["CPUExecutionProvider"],
+                cpu_prov_opts,
+                cpu_sess,
+            )
+            cpu_app.prepare(ctx_id=-1, det_size=self.det_size)
+            cpu_det = getattr(cpu_app, "det_model", None)
+            cpu_models = getattr(cpu_app, "models", None)
+            cpu_rec = cpu_models.get("recognition") if isinstance(cpu_models, dict) else None
+            if cpu_det is None or cpu_rec is None or not hasattr(cpu_rec, "get_feat"):
+                return None
+
+            # One warmup pass on CPU before timing
+            cpu_det.detect(bench_img, max_num=0, metric="default")
+            cpu_rec.get_feat(bench_crops)
+
+            t1 = time.perf_counter()
+            cpu_det.detect(bench_img, max_num=0, metric="default")
+            cpu_rec.get_feat(bench_crops)
+            t_cpu = time.perf_counter() - t1
+
+            if t_cpu < t_dml * 0.95:
+                return cpu_app
+        except Exception:
+            return None
+        return None
+
     @staticmethod
     def load_image_bgr(path: Path) -> np.ndarray | None:
-        """Load image with EXIF orientation correction -> BGR numpy array (reduced JPEG decode when huge)."""
+        """Load image with EXIF orientation correction -> BGR numpy array (tiered fast JPEG DCT decode)."""
         try:
-            use_reduced = False
+            decode_flag = cv2.IMREAD_COLOR
             try:
                 with Image.open(path) as hdr:
                     fmt = (hdr.format or "").upper()
                     w, h = hdr.size
-                    if fmt in ("JPEG", "MPO") and max(w, h) >= 2400:
-                        use_reduced = True
+                    long_edge = max(w, h)
+                    if fmt in ("JPEG", "MPO"):
+                        if long_edge >= 4800:
+                            decode_flag = cv2.IMREAD_REDUCED_COLOR_4
+                        elif long_edge >= 2400:
+                            decode_flag = cv2.IMREAD_REDUCED_COLOR_2
             except Exception:
                 pass
 
             raw = np.fromfile(str(path), dtype=np.uint8)
             if raw.size > 0:
-                flag = cv2.IMREAD_REDUCED_COLOR_2 if use_reduced else cv2.IMREAD_COLOR
-                bgr = cv2.imdecode(raw, flag)
+                bgr = cv2.imdecode(raw, decode_flag)
                 if bgr is not None and bgr.size > 0:
                     return bgr
         except Exception:
@@ -231,25 +297,22 @@ class FaceEngine:
             return None
 
     def _detect_and_embed(self, app: Any, bgr: np.ndarray) -> list[Any]:
-        """Run detection + recognition, batching ArcFace crops when backend supports dynamic batching."""
+        """Run detection once + recognition (batched on CPU/CUDA, sequential on CoreML/DirectML)."""
         det_model = getattr(app, "det_model", None)
         models = getattr(app, "models", None)
         rec_model = models.get("recognition") if isinstance(models, dict) else None
 
-        # CoreML and DirectML fail on dynamic batching (N > 1) in w600k_r50.onnx;
-        # run sequential per-face inference on those providers.
-        if (
-            det_model is None
-            or rec_model is None
-            or self._active_provider in ("CoreMLExecutionProvider", "DmlExecutionProvider")
-            or not hasattr(rec_model, "get_feat")
-        ):
+        if det_model is None or rec_model is None or not hasattr(rec_model, "get_feat"):
             return self._run_with_cpu_fallback(app, bgr)
 
-        bboxes, kpss = det_model.detect(bgr, max_num=0, metric="default")
+        try:
+            bboxes, kpss = det_model.detect(bgr, max_num=0, metric="default")
+        except Exception:
+            return self._run_with_cpu_fallback(app, bgr)
+
         if bboxes is None or bboxes.shape[0] == 0:
             return []
-        if bboxes.shape[0] == 1 or kpss is None:
+        if kpss is None:
             return self._run_with_cpu_fallback(app, bgr)
 
         from insightface.app.common import Face
@@ -259,14 +322,20 @@ class FaceEngine:
             face_align.norm_crop(bgr, landmark=kpss[i], image_size=rec_model.input_size[0])
             for i in range(bboxes.shape[0])
         ]
+        sequential_only = self._active_provider in ("CoreMLExecutionProvider", "DmlExecutionProvider")
         try:
-            feats = rec_model.get_feat(crops)
+            if sequential_only or len(crops) == 1:
+                feats = [np.asarray(rec_model.get_feat([c])[0], dtype=np.float32).flatten() for c in crops]
+            else:
+                raw_feats = rec_model.get_feat(crops)
+                feats = [np.asarray(raw_feats[i], dtype=np.float32).flatten() for i in range(len(crops))]
         except Exception:
             return self._run_with_cpu_fallback(app, bgr)
+
         results: list[Any] = []
         for i in range(bboxes.shape[0]):
             face = Face(bbox=bboxes[i, 0:4], kps=kpss[i], det_score=bboxes[i, 4])
-            face.embedding = np.asarray(feats[i], dtype=np.float32).flatten()
+            face.embedding = feats[i]
             results.append(face)
         return results
 

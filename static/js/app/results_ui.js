@@ -481,8 +481,16 @@
     }
   }
 
+  function formatJobMessage(snap) {
+    if (!snap) return "";
+    if (snap.message_key) {
+      return t(snap.message_key, snap.message_params || {});
+    }
+    return snap.message || "";
+  }
+
   function updateProgressUI(snap) {
-    $("progress-message").textContent = snap.message || "";
+    $("progress-message").textContent = formatJobMessage(snap);
     const pct = snap.total > 0 ? Math.min(100, Math.round((snap.current / snap.total) * 100)) : snap.status === "completed" ? 100 : 12;
     $("progress-bar-fill").style.width = `${pct}%`;
 
@@ -532,7 +540,7 @@
         } else if (snap.status === "completed") {
           $("progress-box").classList.add("hidden");
           $("progress-box").classList.remove("is-downloading", "is-scanning");
-          showToast(snap.message);
+          showToast(formatJobMessage(snap));
         } else {
           showToast(t("toast_job_cancelled"));
         }

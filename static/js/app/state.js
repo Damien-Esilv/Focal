@@ -46,12 +46,26 @@
   const $ = (id) => document.getElementById(id);
 
   let toastTimer = null;
-  function showToast(msg, isError = false) {
+  function showToast(msg, isError = false, opts = {}) {
     const el = $("toast");
-    el.textContent = msg;
-    el.className = "toast" + (isError ? " error" : "");
+    const persistent = Boolean(opts && opts.persistent);
+    const loading = Boolean(opts && opts.loading);
+    el.innerHTML = "";
+    if (loading) {
+      const spin = document.createElement("span");
+      spin.className = "toast-spinner";
+      spin.setAttribute("aria-hidden", "true");
+      const text = document.createElement("span");
+      text.textContent = msg;
+      el.append(spin, text);
+    } else {
+      el.textContent = msg;
+    }
+    el.className = "toast" + (isError ? " error" : "") + (loading ? " is-loading" : "");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
+    if (!persistent) {
+      toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
+    }
   }
 
   function activeEvent() {

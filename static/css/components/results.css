@@ -845,4 +845,21 @@
   max-width: 390px;
 }
 .toast.error { background: var(--color-accent); }
+.toast.is-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+.toast-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--surface-glass-border);
+  border-top-color: var(--color-accent);
+  flex-shrink: 0;
+  animation: toastSpin 0.8s linear infinite;
+}
+@keyframes toastSpin {
+  to { transform: rotate(360deg); }
+}
 
