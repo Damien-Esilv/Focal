@@ -127,6 +127,11 @@ fn spawn_sidecar_and_navigate(app: &tauri::AppHandle) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
+    if let Ok(app_data_dir) = app.path().app_data_dir() {
+        let _ = std::fs::create_dir_all(&app_data_dir);
+        cmd.env("FOCAL_DATA_DIR", app_data_dir);
+    }
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

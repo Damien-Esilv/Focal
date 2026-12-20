@@ -16,10 +16,10 @@
 - **Public Cloud Drives & Full-Resolution Galleries** — Automatically resolves public **Google Drive, iCloud Shared Albums, OneDrive, Dropbox, and Google Photos** links, and upgrades WordPress (`-scaled`/`-WxH`), Jetpack, Squarespace, Shopify, Cloudinary, and Imgix URLs to original full-resolution files with intact EXIF metadata.
 - **Individual Pet Recognition (Dogs, Cats, Rabbits & More)** — Switch a profile to **Animal** in Step 2 to track individual pets, boosted by optional **collar color cues** and **linked owner co-occurrence**.
 - **Built-in Settings, Model Manager & Automatic Updates** — Open the **☰ menu → Settings & AI Models** anytime to manage disk usage, choose between `Pet Re-ID Base` (recommended) and `Small` (lighter), or download/delete models with live progress (auto-downloads the face model on first launch). Automatic GitHub Releases update detection notifies you in the top bar.
-- **Unified Single-Folder Local Storage** — All app data (database, people, photo cache, logs, and AI models) lives inside **one single folder** for effortless backup or full uninstall:
-  - **macOS (Desktop App):** `~/Library/Application Support/Focal/`
-  - **Windows (Desktop App):** `%APPDATA%\Focal\`
-  - **Linux (Desktop App):** `~/.local/share/focal/`
+- **Unified Single-Folder Local Storage** — All app data (database, people, photo cache, logs, and AI models) lives inside **one single folder** (automatically removed when checking *"Delete the application data"* in the Windows uninstaller):
+  - **macOS (Desktop App):** `~/Library/Application Support/com.damienesilv.focal/`
+  - **Windows (Desktop App):** `%APPDATA%\com.damienesilv.focal\`
+  - **Linux (Desktop App):** `~/.local/share/com.damienesilv.focal/`
   - **Source / Browser Mode:** `<Focal folder>/data/`
 - **Zero-Config Hardware Acceleration** — Automatically detects your hardware and installs only what your machine needs: **Apple CoreML** (Apple Silicon M1–M4), **tuned CPU MLAS** (Intel Macs), **NVIDIA CUDA** or **DirectML GPU** (Windows), and **NVIDIA CUDA / AMD ROCm / Intel OpenVINO** (Linux).
 - **Smart Group Reference Photos & 1-Click Face Picker** — Upload solo or group photos in a unified Grid/List dropzone: solo & confirmed faces act as anchors to auto-select the right person in group photos, ambiguous photos are flagged *"To confirm"* with a pre-search warning, and an interactive bounding-box modal lets you inspect or fix any selection in 1 click.
