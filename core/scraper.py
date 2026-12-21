@@ -4,6 +4,7 @@ import hashlib
 import re
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
@@ -1038,6 +1039,31 @@ def collect_local_images(folder_path: str) -> list[Path]:
         images.append(resolved)
     images.sort(key=lambda p: p.relative_to(root).as_posix().lower())
     return images
+
+
+def build_local_photo_map(folder_path: str) -> dict[str, Path]:
+    """
+    Map a unique display name to every photo of a local folder and its subfolders.
+
+    Photos keep their own file name; only those sharing one (cameras restart at IMG_0001 in each
+    DCIM subfolder) get their folder name as a prefix. Comparison ignores case because results are
+    exported side by side, possibly on a case-insensitive disk.
+    """
+    root = Path(folder_path).expanduser().resolve()
+    paths = collect_local_images(folder_path)
+    counts = Counter(p.name.casefold() for p in paths)
+    out: dict[str, Path] = {p.name: p for p in paths if counts[p.name.casefold()] == 1}
+    used = {name.casefold() for name in out}
+    shared = [p for p in paths if counts[p.name.casefold()] > 1]
+    for p in sorted(shared, key=lambda p: p.parent != root):  # files at the root keep their name
+        prefix = "" if p.parent == root else re.sub(r"\.\.+", ".", p.parent.name[:60]).strip(" .") + "_"
+        name, n = f"{prefix}{p.name}", 2
+        while name.casefold() in used:
+            name = f"{prefix}{p.stem}_{n}{p.suffix}"
+            n += 1
+        used.add(name.casefold())
+        out[name] = p
+    return {name: p for name, p in sorted(out.items(), key=lambda kv: kv[1].relative_to(root).as_posix().lower())}
 
 
 _WP_SCALED_RE = re.compile(r"-scaled(?=\.(?:jpe?g|png|webp)$)", re.I)

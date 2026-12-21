@@ -6,6 +6,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -66,3 +68,114 @@ def test_install_sh_finds_standalone_python_whatever_the_url_encoding(tmp_path: 
     requested = (tmp_path / "download.txt").read_text(encoding="utf-8")
     assert f"cpython-3.12.16{plus}20261215-" in requested
     assert "stripped" not in requested
+
+
+def test_local_photo_map_keeps_photos_sharing_a_name(tmp_path: Path) -> None:
+    """Cameras restart at IMG_0001: two folders often hold different photos with the same name."""
+    from core.scraper import build_local_photo_map
+
+    for rel in ("IMG_1.jpg", "101CANON/IMG_7.jpg", "102CANON/IMG_7.JPG", "a/b/IMG_7.jpg", "a_b/IMG_7.jpg", "seule.jpg"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(rel.encode())
+    photo_map = build_local_photo_map(str(tmp_path))
+    assert {p.read_bytes().decode() for p in photo_map.values()} == {
+        "IMG_1.jpg", "101CANON/IMG_7.jpg", "102CANON/IMG_7.JPG", "a/b/IMG_7.jpg", "a_b/IMG_7.jpg", "seule.jpg",
+    }
+    # Names stay unique once exported side by side on a case-insensitive disk (Windows, macOS)
+    assert len({name.casefold() for name in photo_map}) == 6
+    # Unambiguous photos keep their own name, and no name can escape the export folder
+    assert photo_map["seule.jpg"].name == "seule.jpg" and "IMG_1.jpg" in photo_map
+    assert all("/" not in n and "\\" not in n and ".." not in n for n in photo_map)
+    assert photo_map["101CANON_IMG_7.jpg"].parent.name == "101CANON"
+
+
+def test_index_forgets_faces_of_a_replaced_file(tmp_path: Path, monkeypatch) -> None:
+    """Same name, other content (changed folder or replaced file): old faces must not survive in the cache."""
+    import numpy as np
+
+    import core.pipeline as pipe
+    from tests.helpers import make_synthetic_jpeg, unit_vec
+
+    seen: list[int] = []
+
+    def fake_extract(_app, bgr):
+        seen.append(int(bgr[0, 0, 0]))
+        vec = unit_vec(1 if bgr[0, 0, 0] > 100 else 2)
+        return [{"embedding": vec, "bbox": [0, 0, 9, 9], "bbox_norm": [0, 0, 0.1, 0.1], "det_score": 0.9}]
+
+    monkeypatch.setattr(pipe.engine, "ensure_loaded", lambda: object())
+    monkeypatch.setattr(pipe.engine, "_extract_faces_from_bgr", fake_extract)
+    a, b, kept = tmp_path / "a" / "DSC_1.jpg", tmp_path / "b" / "DSC_1.jpg", tmp_path / "a" / "DSC_2.jpg"
+    for path, blue in ((a, 200), (b, 20), (kept, 200)):
+        path.parent.mkdir(exist_ok=True)
+        make_synthetic_jpeg(path, size=(320, 240), color=(10, 10, blue))
+    cache = tmp_path / "index.npz"
+
+    def index(photo_map: dict[str, Path], **kw) -> dict:
+        return pipe.index_event_media(photo_map, cache, include_humans=True, include_pets=False, **kw)
+
+    index({"DSC_1.jpg": a, "DSC_2.jpg": kept})
+    assert len(seen) == 2
+    index({"DSC_1.jpg": a, "DSC_2.jpg": kept})
+    assert len(seen) == 2, "unchanged photos must come from the cache"
+
+    data = index({"DSC_1.jpg": b, "DSC_2.jpg": kept})
+    assert len(seen) == 3, "only the replaced photo is analysed again"
+    idx = data["indexed_files"].index("DSC_1.jpg")
+    rows = data["face_embeddings"][data["face_file_indices"] == idx]
+    assert rows.shape[0] == 1 and np.allclose(rows[0], unit_vec(2))
+
+    # Cancelled right after a replacement: the photo must still be analysed next time
+    cancelled = threading.Event()
+    cancelled.set()
+    index({"DSC_1.jpg": a, "DSC_2.jpg": kept}, cancel_event=cancelled)
+    assert len(seen) == 3
+    data = index({"DSC_1.jpg": a, "DSC_2.jpg": kept})
+    rows = data["face_embeddings"][data["face_file_indices"] == data["indexed_files"].index("DSC_1.jpg")]
+    assert len(seen) == 4 and np.allclose(rows[0], unit_vec(1))
+
+
+def test_photo_added_during_a_people_only_search_is_searched_for_pets_later(tmp_path: Path, monkeypatch) -> None:
+    import core.pipeline as pipe
+    from tests.helpers import make_synthetic_jpeg
+
+    pets_seen: list[int] = []
+    monkeypatch.setattr(pipe.engine, "ensure_loaded", lambda: object())
+    monkeypatch.setattr(pipe.engine, "_extract_faces_from_bgr", lambda _app, _bgr: [])
+    monkeypatch.setattr(pipe.pet_engine, "ensure_loaded", lambda variant=None: None)
+    monkeypatch.setattr(pipe.pet_engine, "extract_pets_from_bgr", lambda bgr: pets_seen.append(1) or [])
+    photos = {}
+    for name in ("a.jpg", "b.jpg"):
+        make_synthetic_jpeg(tmp_path / name)
+        photos[name] = tmp_path / name
+    cache = tmp_path / "index.npz"
+    pipe.index_event_media({"a.jpg": photos["a.jpg"]}, cache, include_humans=True, include_pets=True)
+    pipe.index_event_media(photos, cache, include_humans=True, include_pets=False)
+    assert len(pets_seen) == 1
+    pipe.index_event_media(photos, cache, include_humans=True, include_pets=True)
+    assert len(pets_seen) == 2, "b.jpg was never searched for pets"
+
+
+def test_cancel_is_immediate_and_leaves_no_thread_holding_photos(tmp_path: Path, monkeypatch) -> None:
+    """The decode queue was left full on cancel: 2 s wait, then a thread stuck for ever with decoded photos."""
+    import core.pipeline as pipe
+    from tests.helpers import make_synthetic_jpeg
+
+    photos = {f"p{i}.jpg": tmp_path / f"p{i}.jpg" for i in range(12)}
+    for path in photos.values():
+        make_synthetic_jpeg(path)
+    cancel = threading.Event()
+
+    def slow_extract(_app, _bgr):
+        time.sleep(0.2)  # let the producers fill the queue
+        cancel.set()
+        return []
+
+    monkeypatch.setattr(pipe.engine, "ensure_loaded", lambda: object())
+    monkeypatch.setattr(pipe.engine, "_extract_faces_from_bgr", slow_extract)
+    t0 = time.perf_counter()
+    pipe.index_event_media(photos, tmp_path / "i.npz", include_humans=True, include_pets=False, cancel_event=cancel)
+    elapsed = time.perf_counter() - t0
+    leftovers = [t.name for t in threading.enumerate() if t.name.startswith("focal-decode")]
+    assert not leftovers, f"threads still alive: {leftovers}"
+    assert elapsed < 1.5, f"cancel took {elapsed:.1f}s"

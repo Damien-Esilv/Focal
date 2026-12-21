@@ -18,7 +18,7 @@ from pydantic import BaseModel
 import core.storage as storage
 from core.config import DEFAULT_OUTPUT_DIR
 from core.media_loader import open_pil_image
-from core.scraper import collect_local_images
+from core.scraper import build_local_photo_map
 
 
 class LocationPayload(BaseModel):
@@ -477,9 +477,10 @@ def resolve_event_photo_path(
 
     if src_folder and src_folder.exists() and src_folder.is_dir():
         try:
-            for p in collect_local_images(str(src_folder)):
-                if p.name == filename:
-                    return p
+            photo_map = build_local_photo_map(str(src_folder))
+            found = photo_map.get(filename) or next((p for p in photo_map.values() if p.name == filename), None)
+            if found:
+                return found
         except OSError:
             pass
 

@@ -629,6 +629,9 @@ class FaceEngine:
                     "face_bboxes": np.asarray(data["face_bboxes"], dtype=np.float32),
                     "face_scores": np.asarray(data["face_scores"], dtype=np.float32),
                 }
+                for key in ("file_signatures", "file_modes"):
+                    if key in data and data[key].shape[0] == len(indexed_files):
+                        out[key] = [str(v) for v in data[key].tolist()]
                 if "face_bboxes_norm" in data:
                     out["face_bboxes_norm"] = np.asarray(data["face_bboxes_norm"], dtype=np.float32)
                 if "face_sharpness" in data:
@@ -667,6 +670,9 @@ class FaceEngine:
             "face_bboxes": face_bboxes,
             "face_scores": face_scores,
         }
+        for key in ("file_signatures", "file_modes"):
+            if index_data.get(key):
+                payload[key] = np.array(list(index_data[key]), dtype=str)
         if "indexed_modes" in index_data and index_data["indexed_modes"] is not None:
             payload["indexed_modes"] = np.array(list(index_data["indexed_modes"]), dtype=str)
         if "pet_variant" in index_data and index_data["pet_variant"]:
