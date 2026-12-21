@@ -441,3 +441,78 @@ def test_runtime_api_download_probe_lifecycle_and_cleanup(tmp_path: Path, monkey
     assert r_del_now.status_code == 200
     assert r_del_now.json()["pending_restart"] is False
     assert not (rdir / rh.WIN_OPENVINO_ID).exists()
+
+
+def test_runtime_probe_uses_compatible_onnx_ir_version(tmp_path: Path, monkeypatch):
+    import re
+
+    import onnx
+    import onnxruntime as ort
+    from onnx import helper
+
+    from core import runtime_bootstrap as rb
+    from scripts.setup_runtime import probe_ort_provider
+
+    captured_ir: list[int | None] = []
+    orig_make_model = helper.make_model
+
+    def spy_make_model(*args, **kwargs):
+        captured_ir.append(kwargs.get("ir_version"))
+        return orig_make_model(*args, **kwargs)
+
+    monkeypatch.setattr(helper, "make_model", spy_make_model)
+    empty_pack = tmp_path / "empty_pack"
+    empty_pack.mkdir()
+    orig_meta = list(sys.meta_path)
+    orig_path = list(sys.path)
+    try:
+        # 1. Live CPU probe executes cleanly and pins ir_version <= 9
+        rc = rb.run_runtime_probe(empty_pack, "CPUExecutionProvider")
+        assert rc == 0
+        assert captured_ir and captured_ir[0] is not None and captured_ir[0] <= 9
+
+        # 2. Verify serialized ONNX wire protobuf has ir_version <= 9 across ALL accelerator providers
+        for provider in (
+            "OpenVINOExecutionProvider",
+            "CUDAExecutionProvider",
+            "ROCMExecutionProvider",
+            "DmlExecutionProvider",
+        ):
+            wire_irs: list[int] = []
+
+            class _FakeSess:
+                def __init__(self, model_bytes, **_kw):
+                    parsed = onnx.load_from_string(model_bytes)
+                    wire_irs.append(int(parsed.ir_version))
+
+                def get_providers(self):
+                    return [provider, "CPUExecutionProvider"]
+
+                def run(self, _out, _feed):
+                    return [None]
+
+            monkeypatch.setattr(ort, "get_available_providers", lambda p=provider: [p, "CPUExecutionProvider"])
+            monkeypatch.setattr(ort, "InferenceSession", _FakeSess)
+            assert rb.run_runtime_probe(empty_pack, provider) == 0
+            assert wire_irs == [8], f"Unexpected serialized IR version for {provider}: {wire_irs}"
+    finally:
+        sys.meta_path[:] = orig_meta
+        sys.path[:] = orig_path
+        rb._ACTIVE_FINDER = None
+        rb._reset_bootstrap_state()
+
+    # 3. Verify CLI installer probe (`scripts/setup_runtime.py`) also succeeds live
+    assert probe_ort_provider("CPUExecutionProvider") is True
+
+    # 4. Repo-wide static guardrail: every `make_model(...)` in core/ & scripts/ MUST explicitly set `ir_version=`
+    project_root = Path(__file__).resolve().parent.parent
+    checked_calls = 0
+    for folder in ("core", "scripts"):
+        for py_file in sorted((project_root / folder).rglob("*.py")):
+            src = py_file.read_text(encoding="utf-8")
+            for match in re.finditer(r"make_model\(([^)]*)\)", src, re.S):
+                checked_calls += 1
+                assert "ir_version=" in match.group(1), (
+                    f"{py_file.relative_to(project_root)} calls make_model(...) without explicit ir_version="
+                )
+    assert checked_calls >= 2

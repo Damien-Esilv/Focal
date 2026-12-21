@@ -352,7 +352,7 @@ def run_runtime_probe(pack_dir: Path, provider: str) -> int:
         y_info = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 4])
         node = helper.make_node("Identity", ["X"], ["Y"])
         graph = helper.make_graph([node], "focal_runtime_probe", [x_info], [y_info])
-        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+        model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 13)])
 
         so = ort.SessionOptions()
         provs = [provider, "CPUExecutionProvider"] if provider != "CPUExecutionProvider" else ["CPUExecutionProvider"]

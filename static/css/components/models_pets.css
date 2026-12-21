@@ -613,6 +613,7 @@
   display: flex;
   align-items: center;
   gap: 0.45rem;
+  flex-shrink: 0;
 }
 
 .model-dl-pct {
@@ -620,6 +621,7 @@
   font-size: 0.8rem;
   font-weight: 700;
   color: var(--color-aqua);
+  white-space: nowrap;
 }
 
 .pet-model-gate-banner {

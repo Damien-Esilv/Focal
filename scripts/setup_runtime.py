@@ -398,7 +398,7 @@ def probe_ort_provider(provider: str) -> bool:
         "Y = helper.make_tensor_value_info('Y', TensorProto.FLOAT, [1, 4])\n"
         "node = helper.make_node('Identity', ['X'], ['Y'])\n"
         "graph = helper.make_graph([node], 'probe', [X], [Y])\n"
-        "model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 13)])\n"
+        "model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid('', 13)])\n"
         "so = ort.SessionOptions()\n"
         "if target == 'DmlExecutionProvider':\n"
         "    so.enable_mem_pattern = False\n"
