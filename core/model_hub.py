@@ -463,6 +463,23 @@ class ModelDownloadManager:
             )
         except Exception:
             tmp_file.unlink(missing_ok=True)
+            if model_dir.is_dir():
+                for stray_tmp in list(model_dir.glob("*.tmp")):
+                    try:
+                        stray_tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if not is_model_installed(model_id):
+                for req_path in spec["required_files"]:
+                    try:
+                        Path(req_path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if model_dir.is_dir():
+                    try:
+                        model_dir.rmdir()
+                    except OSError:
+                        pass
             raise
 
     def _run_download_task(self, task: ModelDownloadTask) -> None:

@@ -806,3 +806,74 @@ def test_directml_skips_dynamic_batching_and_falls_back_to_cpu_on_runtime_error(
     solo_faces = eng._detect_and_embed(_SoloApp(), np.zeros((64, 64, 3), dtype=np.uint8))
     assert len(solo_faces) == 1
     assert solo_calls == {"det": 1, "get_feat": 1, "app_get": 0}
+
+
+def test_model_download_error_and_startup_cleanup_remove_partial_files(monkeypatch, tmp_path: Path):
+    import zipfile
+    import pytest
+    import core.config as cfg
+    from core import model_hub as mh
+    from core import storage as st
+
+    monkeypatch.setattr(cfg, "MODELS_DIR", tmp_path / "models")
+    monkeypatch.setattr(cfg, "INSIGHTFACE_ROOT", tmp_path / "insightface")
+    monkeypatch.setattr(cfg, "BUFFALO_DIR", tmp_path / "insightface" / "models" / "buffalo_l")
+    monkeypatch.setattr(cfg, "RUNTIME_DIR", tmp_path / "runtime")
+    monkeypatch.setattr(st, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(st, "STATE_FILE", tmp_path / "state.json")
+
+    # Build a zip that extracts det_10g.onnx then raises mid-extraction on w600k_r50.onnx
+    bad_zip = tmp_path / "bad_buffalo.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("buffalo_l/det_10g.onnx", b"A" * 4096)
+        zf.writestr("buffalo_l/w600k_r50.onnx", b"B" * 4096)
+    bad_bytes = bad_zip.read_bytes()
+
+    class _FakeResp:
+        status_code = 200
+        headers = {"Content-Length": str(len(bad_bytes))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=131072):
+            yield bad_bytes
+
+    orig_open = zipfile.ZipFile.open
+
+    def _failing_open(self, name, *args, **kwargs):
+        fname = name.filename if hasattr(name, "filename") else str(name)
+        if fname.endswith("w600k_r50.onnx"):
+            raise OSError("Simulated disk full mid-extraction")
+        return orig_open(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(mh.requests, "get", lambda *a, **kw: _FakeResp())
+    monkeypatch.setattr(zipfile.ZipFile, "open", _failing_open)
+
+    mgr = type(mh.model_manager)()
+    task = mh.ModelDownloadTask("dl_fail_1", [mh.HUMAN_MODEL_ID], [])
+    with pytest.raises(OSError, match="Simulated disk full"):
+        mgr._download_single_model(task, mh.HUMAN_MODEL_ID)
+
+    # Both the .zip.tmp AND the half-extracted det_10g.onnx must be wiped
+    assert not (cfg.BUFFALO_DIR.parent / "buffalo_l.zip.tmp").exists()
+    assert not (cfg.BUFFALO_DIR / "det_10g.onnx").exists()
+    assert not (cfg.BUFFALO_DIR / "w600k_r50.onnx").exists()
+
+    # Startup cleanup_incomplete_artifacts must purge partial models while keeping complete ones
+    cfg.BUFFALO_DIR.mkdir(parents=True, exist_ok=True)
+    (cfg.BUFFALO_DIR / "det_10g.onnx").write_bytes(b"X" * 4096)  # incomplete (missing w600k_r50.onnx)
+    complete_pet = cfg.MODELS_DIR / "pet_detector" / "mdv6-yolov9c-int8.onnx"
+    complete_pet.parent.mkdir(parents=True, exist_ok=True)
+    complete_pet.write_bytes(b"Y" * 4096)  # complete
+
+    stats = st.cleanup_incomplete_artifacts()
+    assert stats["temp_files_removed"] >= 1
+    assert not (cfg.BUFFALO_DIR / "det_10g.onnx").exists()
+    assert complete_pet.is_file()

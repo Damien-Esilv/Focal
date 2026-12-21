@@ -448,7 +448,7 @@ def cleanup_incomplete_artifacts() -> dict[str, int]:
 
     stats = {"incomplete_caches_removed": 0, "orphan_caches_removed": 0, "temp_files_removed": 0}
 
-    # 1. Remove interrupted model download *.tmp files
+    # 1. Remove interrupted model download *.tmp files & partial uncompleted model files
     for root in {cfg.MODELS_DIR, cfg.INSIGHTFACE_ROOT}:
         if not root.exists():
             continue
@@ -459,6 +459,29 @@ def cleanup_incomplete_artifacts() -> dict[str, int]:
                     stats["temp_files_removed"] += 1
                 except OSError:
                     pass
+
+    try:
+        from core.model_hub import get_model_specs, is_model_installed
+
+        for mid, spec in get_model_specs().items():
+            if is_model_installed(mid):
+                continue
+            for req_f in spec.get("required_files") or []:
+                rp = Path(req_f)
+                if rp.is_file():
+                    try:
+                        rp.unlink(missing_ok=True)
+                        stats["temp_files_removed"] += 1
+                    except OSError:
+                        pass
+            mdir = Path(spec["model_dir"])
+            if mdir.is_dir():
+                try:
+                    mdir.rmdir()
+                except OSError:
+                    pass
+    except Exception:
+        pass
 
     # 1b. Remove interrupted runtime pack downloads (.staging and incomplete pack dirs missing .complete)
     rt_root = Path(cfg.RUNTIME_DIR)

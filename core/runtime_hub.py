@@ -56,13 +56,63 @@ _NVIDIA_CU12_PKGS = [
     "nvidia-curand-cu12",
 ]
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ANSI_ESCAPE_RE = re.compile(r"(?:\x1b|\u2190)\[[0-9;?]*[A-Za-z]")
+_ORT_TS_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+")
 
 
-def _clean_probe_error(raw: str, max_len: int = 220) -> str:
-    """Strip ANSI escape codes and collapse noisy stderr into a concise user-facing message."""
-    cleaned = _ANSI_ESCAPE_RE.sub("", str(raw or ""))
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+def _decode_subprocess_output(raw: bytes | str | None) -> str:
+    """Decode subprocess bytes cleanly, handling Windows ONNX Runtime UTF-16LE std::wclog + UTF-8 mix."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.replace("\x00", "")
+    if not raw:
+        return ""
+    if b"\x00" not in raw:
+        return raw.decode("utf-8", errors="replace")
+
+    data = raw
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        data = data[2:]
+
+    # Split on UTF-16LE CRLF/LF first, then ASCII LF, so mixed UTF-16LE (ORT CLogSink)
+    # and UTF-8 (Python stderr) lines are each decoded with the right encoding.
+    chunks: list[bytes] = []
+    for part in data.replace(b"\r\x00\n\x00", b"\n\x00").split(b"\n\x00"):
+        if b"\x00" not in part:
+            chunks.extend(part.split(b"\n"))
+        else:
+            chunks.append(part)
+
+    lines: list[str] = []
+    for chunk in chunks:
+        if not chunk:
+            continue
+        nul_count = chunk.count(b"\x00")
+        if nul_count >= max(1, len(chunk) // 4):
+            aligned = chunk
+            if len(aligned) % 2 == 1:
+                aligned = aligned[1:] if aligned.startswith(b"\x00") else aligned + b"\x00"
+            decoded = aligned.decode("utf-16-le", errors="replace").replace("\x00", "")
+        else:
+            decoded = chunk.decode("utf-8", errors="replace").replace("\x00", "")
+        lines.append(decoded)
+    return "\n".join(lines)
+
+
+def _clean_probe_error(raw: str, max_len: int = 1200) -> str:
+    """Strip NUL bytes, ANSI codes, and noisy timestamps while preserving readable multi-line error details."""
+    text = str(raw or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    lines: list[str] = []
+    for line in text.splitlines():
+        cleaned_line = re.sub(r"[ \t]+", " ", line).strip()
+        cleaned_line = _ORT_TS_PREFIX_RE.sub("", cleaned_line).strip()
+        if not cleaned_line:
+            continue
+        if not lines or lines[-1] != cleaned_line:
+            lines.append(cleaned_line)
+    cleaned = "\n".join(lines).strip()
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 1].rstrip() + "…"
     return cleaned or "provider unavailable"
@@ -164,12 +214,14 @@ def probe_staged_pack(site_dir: Path, provider: str, timeout: int = 60) -> tuple
         run_server = Path(__file__).resolve().parent.parent / "scripts" / "run_server.py"
         cmd = [sys.executable, str(run_server), "--probe-runtime", str(site_dir), "--probe-provider", provider]
 
-    kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": timeout}
+    kwargs: dict[str, Any] = {"capture_output": True, "timeout": timeout}
     if sys.platform == "win32":
         kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
     try:
         proc = subprocess.run(cmd, **kwargs)
-        msg = (proc.stderr or proc.stdout or "").strip()
+        err_txt = _decode_subprocess_output(proc.stderr).strip()
+        out_txt = _decode_subprocess_output(proc.stdout).strip()
+        msg = "\n".join(part for part in (err_txt, out_txt) if part)
         return proc.returncode == 0, msg
     except Exception as exc:
         return False, str(exc)
@@ -590,8 +642,8 @@ class RuntimePackManager:
             task.update(stage="probing", percent=96.0)
             ok, probe_msg = probe_staged_pack(site_dir, spec["provider"])
             if not ok:
-                logger.warning("Runtime probe failed for %s: %s", pack_id, probe_msg)
-                raise RuntimeError(f"Hardware probe failed for {spec['short_label']}: {_clean_probe_error(probe_msg)}")
+                logger.warning("Runtime probe failed for %s:\n%s", pack_id, probe_msg)
+                raise RuntimeError(f"Hardware probe failed for {spec['short_label']}:\n{_clean_probe_error(probe_msg)}")
 
             final_dir = rdir / pack_id
             if final_dir.exists():
@@ -607,9 +659,15 @@ class RuntimePackManager:
             task.finish("completed", activated=True)
         except InterruptedError:
             shutil.rmtree(staging_root, ignore_errors=True)
+            final_dir = rdir / pack_id
+            if final_dir.is_dir() and not (final_dir / COMPLETE_MARKER).is_file():
+                shutil.rmtree(final_dir, ignore_errors=True)
             task.finish("cancelled")
         except Exception as exc:
             shutil.rmtree(staging_root, ignore_errors=True)
+            final_dir = rdir / pack_id
+            if final_dir.is_dir() and not (final_dir / COMPLETE_MARKER).is_file():
+                shutil.rmtree(final_dir, ignore_errors=True)
             task.finish("error", error=str(exc))
         finally:
             with self._lock:
@@ -681,6 +739,8 @@ __all__ = [
     "RuntimePackManager",
     "WIN_CUDA12_ID",
     "WIN_OPENVINO_ID",
+    "_clean_probe_error",
+    "_decode_subprocess_output",
     "_numpy_major",
     "_version_bounds_for_package",
     "extract_wheel_safe",

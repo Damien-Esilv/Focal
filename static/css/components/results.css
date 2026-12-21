@@ -1240,11 +1240,27 @@
 .toast-body {
   min-width: 0;
   flex: 1 1 auto;
-  line-height: 1.4;
+  font-family: var(--font-body);
+  font-size: 0.84rem;
+  line-height: 1.48;
+  white-space: pre-line;
   overflow-wrap: anywhere;
   word-break: break-word;
-  max-height: 160px;
+  max-height: 220px;
   overflow-y: auto;
+  padding-right: 0.45rem;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(253, 255, 238, 0.45) transparent;
+}
+.toast-body::-webkit-scrollbar {
+  width: 6px;
+}
+.toast-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+.toast-body::-webkit-scrollbar-thumb {
+  background: rgba(253, 255, 238, 0.42);
+  border-radius: var(--radius-pill);
 }
 .toast-action-btn {
   flex-shrink: 0;
@@ -1256,6 +1272,7 @@
   overflow: hidden;
   isolation: isolate;
   flex-shrink: 0;
+  align-self: flex-start;
   width: 26px;
   height: 26px;
   padding: 0;
@@ -1553,7 +1570,7 @@
   box-sizing: border-box;
 }
 .toast.is-dismissible {
-  max-width: min(540px, calc(100vw - 32px));
+  max-width: min(560px, calc(100vw - 32px));
 }
 .toast.error { background: var(--color-accent); }
 .toast.is-loading {

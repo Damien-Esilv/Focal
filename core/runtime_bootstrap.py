@@ -39,6 +39,7 @@ _BOOTSTRAP_STATE: dict[str, Any] = {
     "active_pack_id": None,
     "active_provider": None,
     "pack_dir": None,
+    "openvino_device": None,
     "fallback_reason": None,
     "boot_healthy": False,
 }
@@ -68,6 +69,7 @@ def _reset_bootstrap_state(**overrides: Any) -> dict[str, Any]:
             "active_pack_id": None,
             "active_provider": None,
             "pack_dir": None,
+            "openvino_device": None,
             "fallback_reason": None,
             "boot_healthy": False,
         }
@@ -143,6 +145,21 @@ def register_native_lib_dirs(pack_dir: Path, rel_lib_dirs: list[str] | None = No
                     pass
         cur_path = os.environ.get("PATH", "")
         os.environ["PATH"] = os.pathsep.join(path_entries + ([cur_path] if cur_path else []))
+        # Preload core pack DLLs in dependency order so Windows LoadLibraryExW(LOAD_WITH_ALTERED_SEARCH_PATH)
+        # binds to the pack's own DLLs instead of PyInstaller's _internal directory.
+        root = Path(pack_dir).resolve()
+        for rel_parts in (
+            ("openvino", "libs", "tbb12.dll"),
+            ("openvino", "libs", "tbbbind_2_5.dll"),
+            ("openvino", "libs", "openvino.dll"),
+            ("onnxruntime", "capi", "onnxruntime_providers_shared.dll"),
+        ):
+            dll_path = root.joinpath(*rel_parts)
+            if dll_path.is_file():
+                try:
+                    _LOADED_CDLLS.append(ctypes.CDLL(str(dll_path)))
+                except OSError:
+                    pass
     elif sys.platform.startswith("linux"):
         rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
         for d in dirs:
@@ -309,6 +326,7 @@ def bootstrap_active_runtime(runtime_dir: Path | None = None) -> dict[str, Any]:
         active_pack_id=pack_id,
         active_provider=str(manifest.get("provider") or ""),
         pack_dir=str(pack_dir),
+        openvino_device=str(manifest.get("openvino_device") or "") or None,
         fallback_reason=None,
         boot_healthy=False,
     )
@@ -362,12 +380,46 @@ def run_runtime_probe(pack_dir: Path, provider: str) -> int:
 
         so = ort.SessionOptions()
         provs = [provider, "CPUExecutionProvider"] if provider != "CPUExecutionProvider" else ["CPUExecutionProvider"]
-        prov_opts: list[dict[str, Any]] = []
         with tempfile.TemporaryDirectory(prefix="focal-rt-probe-") as tmp_dir:
+            if provider == "OpenVINOExecutionProvider":
+                env_dev = os.environ.get("FOCAL_OPENVINO_DEVICE", "").strip()
+                ov_devices = [env_dev] if env_dev else ["AUTO", "CPU"]
+                last_err: str | None = None
+                last_rc = 1
+                for ov_dev in ov_devices:
+                    try:
+                        sess = ort.InferenceSession(
+                            model.SerializeToString(),
+                            sess_options=so,
+                            providers=provs,
+                            provider_options=[{"cache_dir": tmp_dir, "device_type": ov_dev}, {}],
+                        )
+                        bound = list(sess.get_providers())
+                        if not bound or bound[0] != provider:
+                            last_err = f"Provider {provider!r} silently downgraded to {bound} (device_type={ov_dev})"
+                            last_rc = 3
+                            continue
+                        sess.run(None, {"X": np.ones((1, 4), dtype=np.float32)})
+                        manifest_path = Path(pack_dir).resolve() / MANIFEST_FILE_NAME
+                        if manifest_path.is_file():
+                            try:
+                                man = json.loads(manifest_path.read_text(encoding="utf-8"))
+                                if isinstance(man, dict):
+                                    man["openvino_device"] = ov_dev
+                                    manifest_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
+                            except Exception:
+                                pass
+                        return 0
+                    except Exception as exc:
+                        last_err = f"Runtime probe error ({provider}, device_type={ov_dev}): {exc}"
+                        last_rc = 1
+                if last_err:
+                    sys.stderr.write(last_err + "\n")
+                return last_rc
+
+            prov_opts: list[dict[str, Any]] = []
             for p in provs:
-                if p == "OpenVINOExecutionProvider":
-                    prov_opts.append({"cache_dir": tmp_dir, "device_type": os.environ.get("FOCAL_OPENVINO_DEVICE", "AUTO:GPU,CPU")})
-                elif p == "CUDAExecutionProvider":
+                if p == "CUDAExecutionProvider":
                     prov_opts.append({"cudnn_conv_algo_search": "HEURISTIC", "arena_extend_strategy": "kSameAsRequested"})
                 elif p == "ROCMExecutionProvider":
                     prov_opts.append({"arena_extend_strategy": "kSameAsRequested"})

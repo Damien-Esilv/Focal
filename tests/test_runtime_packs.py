@@ -628,3 +628,170 @@ def test_runtime_abi_version_pairing_and_error_cleanup():
     assert "\x1b" not in cleaned
     assert len(cleaned) <= 120
     assert cleaned.endswith("…")
+
+
+def test_windows_utf16le_stderr_decoding_and_clean_error_formatting():
+    from core import runtime_hub as rh
+
+    # Simulate Windows ONNX Runtime CLogSink (std::wclog -> UTF-16LE) mixed with Python UTF-8 stderr
+    ort_line = (
+        "\x1b[1;31m2026-12-21 20:15:11.0867784 [E:onnxruntime:Default, provider_bridge_ort.cc:2310 "
+        "onnxruntime::OpenVINOProviderFactoryCreator::Create] [ERROR] [OpenVINO] Device GPU is not available\x1b[0m\r\n"
+    )
+    py_line = "Provider 'OpenVINOExecutionProvider' silently downgraded to ['CPUExecutionProvider']\n"
+    mixed_bytes = ort_line.encode("utf-16-le") + py_line.encode("utf-8")
+
+    decoded = rh._decode_subprocess_output(mixed_bytes)
+    assert "\x00" not in decoded
+    assert "Device GPU is not available" in decoded
+    assert "silently downgraded" in decoded
+
+    cleaned = rh._clean_probe_error(decoded)
+    assert "\x00" not in cleaned
+    assert "\x1b" not in cleaned
+    assert "←" not in cleaned
+    assert "2026-12-21 20:15:11.0867784" not in cleaned
+    assert "Device GPU is not available" in cleaned
+    assert "silently downgraded" in cleaned
+    assert "\n" in cleaned
+
+
+def test_windows_dll_preloading_and_openvino_auto_cpu_fallback(monkeypatch, tmp_path: Path):
+    import ctypes
+    import os
+    import sys
+    import onnxruntime as ort
+    from core import hardware as hw_mod
+    from core import runtime_bootstrap as rb
+
+    # 1. Verify Windows DLL preloading loads tbb12 -> openvino -> onnxruntime_providers_shared in order
+    pack_dir = tmp_path / "win_openvino"
+    (pack_dir / "openvino" / "libs").mkdir(parents=True)
+    (pack_dir / "onnxruntime" / "capi").mkdir(parents=True)
+    for rel in (
+        "openvino/libs/tbb12.dll",
+        "openvino/libs/openvino.dll",
+        "onnxruntime/capi/onnxruntime_providers_shared.dll",
+    ):
+        (pack_dir / rel).write_bytes(b"MZ")
+
+    loaded_paths: list[str] = []
+    added_dirs: list[str] = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "add_dll_directory", lambda d: added_dirs.append(d) or d, raising=False)
+    monkeypatch.setattr(ctypes, "CDLL", lambda p, *a, **kw: loaded_paths.append(Path(p).name) or object())
+    monkeypatch.setenv("PATH", "")
+
+    rb.register_native_lib_dirs(pack_dir)
+    assert loaded_paths == ["tbb12.dll", "openvino.dll", "onnxruntime_providers_shared.dll"]
+
+    # 2. Verify OpenVINO probe defaults to AUTO (never AUTO:GPU,CPU), falls back to CPU, and persists manifest
+    monkeypatch.delenv("FOCAL_OPENVINO_DEVICE", raising=False)
+    (pack_dir / rb.MANIFEST_FILE_NAME).write_text(
+        json.dumps({"pack_id": "win_openvino", "provider": "OpenVINOExecutionProvider", "python_abi": rb.current_python_abi()}),
+        encoding="utf-8",
+    )
+
+    seen_devices: list[str] = []
+
+    class _FallbackSess:
+        def __init__(self, _model_bytes, **kwargs):
+            dev = kwargs["provider_options"][0]["device_type"]
+            seen_devices.append(dev)
+            if dev == "AUTO":
+                raise RuntimeError("Simulated GPU OpenCL failure under AUTO")
+
+        def get_providers(self):
+            return ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
+
+        def run(self, _out, _feed):
+            return [None]
+
+    orig_meta = list(sys.meta_path)
+    orig_path = list(sys.path)
+    try:
+        monkeypatch.setattr(sys, "platform", "darwin")  # skip SetErrorMode in probe
+        monkeypatch.setattr(ort, "get_available_providers", lambda: ["OpenVINOExecutionProvider", "CPUExecutionProvider"])
+        monkeypatch.setattr(ort, "InferenceSession", _FallbackSess)
+        rc = rb.run_runtime_probe(pack_dir, "OpenVINOExecutionProvider")
+        assert rc == 0
+        assert seen_devices == ["AUTO", "CPU"]
+
+        man = json.loads((pack_dir / rb.MANIFEST_FILE_NAME).read_text(encoding="utf-8"))
+        assert man["openvino_device"] == "CPU"
+
+        # 3. Verify get_provider_options uses persisted openvino_device (and defaults to AUTO, never AUTO:GPU,CPU)
+        rb._reset_bootstrap_state()
+        default_opts = hw_mod.get_provider_options("OpenVINOExecutionProvider", cache_root=tmp_path)
+        assert default_opts["device_type"] == "AUTO"
+
+        rb._reset_bootstrap_state(openvino_device="CPU")
+        persisted_opts = hw_mod.get_provider_options("OpenVINOExecutionProvider", cache_root=tmp_path)
+        assert persisted_opts["device_type"] == "CPU"
+    finally:
+        sys.meta_path[:] = orig_meta
+        sys.path[:] = orig_path
+        rb._ACTIVE_FINDER = None
+        rb._reset_bootstrap_state()
+
+
+def test_runtime_failed_probe_leaves_zero_staging_or_partial_files(monkeypatch, tmp_path: Path):
+    import hashlib
+    import zipfile
+    from core import runtime_hub as rh
+
+    rdir = tmp_path / "runtime"
+    monkeypatch.setenv("FOCAL_RUNTIME_DIR", str(rdir))
+
+    # Create a tiny valid wheel zip
+    whl_src = tmp_path / "dummy.whl"
+    with zipfile.ZipFile(whl_src, "w") as zf:
+        zf.writestr("onnxruntime/__init__.py", "__version__ = '1.24.1'\n")
+    whl_bytes = whl_src.read_bytes()
+    whl_sha = hashlib.sha256(whl_bytes).hexdigest()
+
+    monkeypatch.setattr(
+        rh,
+        "resolve_pypi_package_wheel",
+        lambda pkg, **_kw: {
+            "package": pkg,
+            "version": "1.24.1",
+            "filename": f"{pkg.replace('-', '_')}-1.24.1-cp312-cp312-win_amd64.whl",
+            "url": f"https://files.example/{pkg}.whl",
+            "sha256": whl_sha,
+            "size": len(whl_bytes),
+        },
+    )
+
+    def _fake_download(_self, _task, _url, dest_tmp: Path, _base: int, _total: int) -> int:
+        dest_tmp.parent.mkdir(parents=True, exist_ok=True)
+        dest_tmp.write_bytes(whl_bytes)
+        return len(whl_bytes)
+
+    monkeypatch.setattr(rh.RuntimePackManager, "_download_wheel_file", _fake_download)
+    monkeypatch.setattr(rh, "probe_staged_pack", lambda _site, _prov: (False, "Simulated probe failure"))
+
+    mgr = rh.RuntimePackManager()
+    hw = {"os_name": "Windows", "arch": "x86_64", "physical_cores": 4, "intel_igpu_only": True}
+    spec = rh.get_runtime_catalog("Windows", "x86_64")[rh.WIN_OPENVINO_ID]
+    task = rh.RuntimeDownloadTask("rt_fail_test", rh.WIN_OPENVINO_ID, 55.0)
+    mgr._run_download_task(task, spec, hw)
+
+    assert task.status == "error"
+    assert "Simulated probe failure" in (task.error or "")
+    assert not (rdir / ".staging" / rh.WIN_OPENVINO_ID).exists()
+    assert not (rdir / rh.WIN_OPENVINO_ID).exists()
+
+
+def test_runtime_prompt_button_parity_and_scrollable_error_toast_css():
+    project_root = Path(__file__).resolve().parent.parent
+    html = (project_root / "static" / "index.html").read_text(encoding="utf-8")
+    assert 'id="btn-runtime-prompt-ignore" class="btn-ghost-light btn-sm"' in html
+
+    shell_css = (project_root / "static" / "css" / "components" / "shell.css").read_text(encoding="utf-8")
+    assert ".update-runtime-actions > button" in shell_css
+
+    results_css = (project_root / "static" / "css" / "components" / "results.css").read_text(encoding="utf-8")
+    assert "white-space: pre-line;" in results_css
+    assert "overflow-y: auto;" in results_css
+    assert ".toast-body::-webkit-scrollbar" in results_css

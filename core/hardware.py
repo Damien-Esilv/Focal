@@ -582,9 +582,12 @@ def get_provider_options(
     if provider_name == "OpenVINOExecutionProvider":
         ov_cache = base_cache / "openvino"
         ov_cache.mkdir(parents=True, exist_ok=True)
+        from core.runtime_bootstrap import get_bootstrap_state
+
+        default_ov_device = str(get_bootstrap_state().get("openvino_device") or "AUTO")
         return {
             "cache_dir": str(ov_cache),
-            "device_type": os.environ.get("FOCAL_OPENVINO_DEVICE", "AUTO:GPU,CPU"),
+            "device_type": os.environ.get("FOCAL_OPENVINO_DEVICE", default_ov_device),
         }
     if provider_name == "DmlExecutionProvider":
         dev_id = int((hw_profile or {}).get("dml_device_id", 0))

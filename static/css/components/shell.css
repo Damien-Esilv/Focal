@@ -1208,8 +1208,25 @@ body[data-active-step="4"] .update-pill-btn {
 
 .update-runtime-actions {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: 0.5rem;
+}
+.update-runtime-actions > button {
+  height: 38px;
+  padding: 0 1rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.84rem;
+  line-height: 1;
+  box-sizing: border-box;
+}
+#btn-runtime-prompt-open {
+  flex: 1 1 auto;
+  width: auto;
+}
+#btn-runtime-prompt-ignore {
+  flex: 0 0 auto;
 }
 
 .update-release-link {
