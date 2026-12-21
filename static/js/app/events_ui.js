@@ -199,6 +199,43 @@
     syncRangeFill($("ev-pet-threshold"), val);
   }
 
+  let settingsMap = null;
+
+  function ensureSettingsGpsMap() {
+    if (settingsMap || !window.FocalMap) return settingsMap;
+    const el = $("settings-gps-map");
+    if (!el) return null;
+    settingsMap = window.FocalMap.createMap(el, {
+      lat: null,
+      lon: null,
+      defaultLat: 48.8566,
+      defaultLon: 2.3522,
+      defaultZoom: 11,
+      zoom: 11,
+      interactivePin: true,
+      onPinChange: (lat, lon) => {
+        $("ev-loc-lat").value = lat.toFixed(6);
+        $("ev-loc-lon").value = lon.toFixed(6);
+        updateGpsSummary({ skipMapSync: true });
+      },
+    });
+    return settingsMap;
+  }
+
+  function resizeSettingsMap() {
+    if (settingsMap) settingsMap.resize();
+  }
+
+  function syncStep1PrimaryButton() {
+    const stype = currentSourceType();
+    const raw = ($("hero-source-input") && $("hero-source-input").value.trim()) || "";
+    const lbl = $("btn-step1-next-label");
+    const arrow = $("btn-step1-next-arrow");
+    const isBrowseMode = stype === "folder" && !raw;
+    if (lbl) lbl.textContent = isBrowseMode ? t("btn_browse") : t("btn_continue");
+    if (arrow) arrow.classList.toggle("hidden", isBrowseMode);
+  }
+
   function setSourceTypeUI(sourceType) {
     document.querySelectorAll(".seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.sourceType === sourceType);
@@ -206,7 +243,13 @@
     $("source-url-field").classList.toggle("hidden", sourceType !== "url");
     $("access-code-field").classList.toggle("hidden", sourceType !== "url");
     $("source-folder-field").classList.toggle("hidden", sourceType !== "folder");
-    $("btn-hero-pick-folder").classList.toggle("hidden", sourceType !== "folder");
+    const dropCue = $("hero-drop-cue");
+    if (dropCue) dropCue.classList.toggle("hidden", sourceType !== "folder");
+    const heroInput = $("hero-source-input");
+    if (heroInput) {
+      heroInput.placeholder = sourceType === "folder" ? t("ph_hero_source_folder") : t("ph_hero_source_url");
+    }
+    syncStep1PrimaryButton();
     renderSubgalleriesUI(activeEvent());
     requestAnimationFrame(updateAllSliders);
   }
@@ -231,13 +274,20 @@
     $("output-tree-preview").textContent = lines.join("\n");
   }
 
-  function updateGpsSummary() {
+  function updateGpsSummary({ skipMapSync = false } = {}) {
     const enabled = $("ev-gps-toggle").checked;
     $("gps-fields-wrap").style.opacity = enabled ? "1" : "0.4";
     const lat = $("ev-loc-lat").value;
     const lon = $("ev-loc-lon").value;
-    const label = $("ev-loc-label").value.trim();
+    const label = $("geo-search-input").value.trim();
     const strip = $("gps-summary");
+    if (!skipMapSync) {
+      const m = ensureSettingsGpsMap();
+      if (m) {
+        if (lat !== "" && lon !== "") m.setView(Number(lat), Number(lon), 14);
+        else m.setView(null, null);
+      }
+    }
     if (enabled && lat !== "" && lon !== "") {
       strip.classList.remove("hidden");
       strip.textContent = t("gps_ready", {
@@ -250,9 +300,78 @@
     }
   }
 
+  async function loadCameraOffsetsForEvent(ev) {
+    const wrap = $("camera-offsets-wrap");
+    const listEl = $("camera-offsets-list");
+    if (!wrap || !listEl) return;
+    const enabled = $("ev-date-toggle").checked;
+    if (!ev || !ev.id || !enabled) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    try {
+      const res = await api(`/api/events/${ev.id}/cameras`);
+      const cams = (res && Array.isArray(res.cameras)) ? res.cameras : [];
+      if (!cams.length) {
+        wrap.classList.add("hidden");
+        listEl.innerHTML = "";
+        return;
+      }
+      const savedOffsets = (ev.date_config && ev.date_config.camera_offsets) || {};
+      listEl.innerHTML = "";
+      for (const cam of cams) {
+        const row = document.createElement("div");
+        row.className = "camera-offset-row";
+        const info = document.createElement("div");
+        info.className = "camera-offset-info";
+        const nameEl = document.createElement("span");
+        nameEl.className = "camera-offset-name";
+        nameEl.textContent = cam.model;
+        const metaEl = document.createElement("span");
+        metaEl.className = "camera-offset-meta";
+        metaEl.textContent = t("camera_offset_meta", { count: cam.count, first: cam.first_time || "—" });
+        info.appendChild(nameEl);
+        info.appendChild(metaEl);
+
+        const inp = document.createElement("input");
+        inp.type = "number";
+        inp.step = "1";
+        inp.min = "-1440";
+        inp.max = "1440";
+        inp.className = "input-dark camera-offset-input";
+        inp.dataset.cameraModel = cam.model;
+        inp.placeholder = "0";
+        inp.value = savedOffsets[cam.model] != null ? String(savedOffsets[cam.model]) : "0";
+        row.appendChild(info);
+        row.appendChild(inp);
+        listEl.appendChild(row);
+      }
+      wrap.classList.remove("hidden");
+    } catch {
+      wrap.classList.add("hidden");
+    }
+  }
+
+  function collectCameraOffsetsFromUI() {
+    const out = {};
+    document.querySelectorAll("#camera-offsets-list .camera-offset-input").forEach((inp) => {
+      const model = inp.dataset.cameraModel;
+      const val = parseInt(inp.value, 10);
+      if (model && Number.isFinite(val) && val !== 0) {
+        out[model] = Math.max(-1440, Math.min(1440, val));
+      }
+    });
+    return out;
+  }
+
   function updateDateSummary() {
     const enabled = $("ev-date-toggle").checked;
     $("date-fields-wrap").style.opacity = enabled ? "1" : "0.4";
+    if (!enabled && $("camera-offsets-wrap")) {
+      $("camera-offsets-wrap").classList.add("hidden");
+    } else if (enabled) {
+      loadCameraOffsetsForEvent(activeEvent());
+    }
     const strip = $("date-summary");
     const sd = $("ev-start-date").value;
     const st = $("ev-start-time").value || "20:00";
@@ -319,12 +438,14 @@
       $("access-code-field").classList.toggle("hidden", currentSourceType() !== "url");
       $("ev-filter-blurry").checked = false;
       $("ev-filter-duplicates").checked = false;
+      if ($("ev-cluster-mode")) $("ev-cluster-mode").value = "cooccurring";
       renderQualityOptions(null);
       renderSubgalleriesUI(null);
-      $("ev-loc-label").value = "";
+      $("geo-search-input").value = "";
       $("ev-loc-lat").value = "";
       $("ev-loc-lon").value = "";
       $("geo-results").classList.add("hidden");
+      syncStep1PrimaryButton();
       updateGpsSummary();
       updateDateSummary();
       updateOutputTreePreview();
@@ -347,16 +468,18 @@
     $("access-code-field").classList.toggle("hidden", (ev.source_type || "url") !== "url");
     $("ev-filter-blurry").checked = Boolean(ev.filter_blurry);
     $("ev-filter-duplicates").checked = Boolean(ev.filter_duplicates);
+    if ($("ev-cluster-mode")) $("ev-cluster-mode").value = ev.cluster_mode || "cooccurring";
     renderQualityOptions(ev);
     renderSubgalleriesUI(ev);
 
     const loc = ev.location || {};
     $("ev-gps-toggle").checked = loc.apply_if_missing !== false;
     $("ev-gps-mode").value = loc.gps_mode === "overwrite" ? "overwrite" : "hybrid";
-    $("ev-loc-label").value = loc.label || "";
+    $("geo-search-input").value = loc.label || "";
     $("ev-loc-lat").value = loc.lat != null ? loc.lat : "";
     $("ev-loc-lon").value = loc.lon != null ? loc.lon : "";
     $("geo-results").classList.add("hidden");
+    syncStep1PrimaryButton();
     updateGpsSummary();
 
     const dc = ev.date_config || {};
@@ -427,12 +550,12 @@
       $("ev-end-date").value = edVal;
     }
     const payload = {
-      name: $("ev-name").value.trim() || "Your Project",
+      name: $("ev-name").value.trim() || t("default_hero_title"),
       source_type: stype,
       source,
       output_dir: $("ev-output-dir").value.trim(),
       location: {
-        label: $("ev-loc-label").value.trim(),
+        label: $("geo-search-input").value.trim(),
         lat: latRaw !== "" ? Number(latRaw) : null,
         lon: lonRaw !== "" ? Number(lonRaw) : null,
         apply_if_missing: $("ev-gps-toggle").checked,
@@ -445,6 +568,7 @@
         end_date: edVal,
         end_time: etVal,
         mode: $("ev-date-mode").value || "fix_missing_or_suspect",
+        camera_offsets: collectCameraOffsetsFromUI(),
       },
       threshold: Number($("ev-threshold").value),
       pet_threshold: Number($("ev-pet-threshold").value),
@@ -453,6 +577,7 @@
       selected_subgalleries: ev.selected_subgalleries || [],
       filter_blurry: Boolean($("ev-filter-blurry") && $("ev-filter-blurry").checked),
       filter_duplicates: Boolean($("ev-filter-duplicates") && $("ev-filter-duplicates").checked),
+      cluster_mode: ($("ev-cluster-mode") && $("ev-cluster-mode").value) || "cooccurring",
       access_code: $("ev-access-code").value,
       selected_person_ids: ev.selected_person_ids || [],
     };
@@ -493,16 +618,20 @@
     setTimeout(() => $("access-code-input").focus(), 40);
   }
 
-  function setProbeStatus(message, variant = "hidden") {
+  function setProbeStatus(message, variant = "hidden", { showLocalFallback = false } = {}) {
     const box = $("probe-status-box");
     const text = $("probe-status-text");
+    const switchBtn = $("btn-probe-switch-local");
     box.classList.remove("hidden", "is-error", "is-warn", "is-ok", "is-probing");
+    if (switchBtn) switchBtn.classList.add("hidden");
     if (variant === "hidden" || !message) {
       box.classList.add("hidden");
       text.textContent = "";
       return;
     }
-    text.textContent = message;
+    const showFallback = showLocalFallback || (variant === "error" && currentSourceType() === "url");
+    text.textContent = showFallback ? `${message} ${t("probe_fallback_local_hint")}` : message;
+    if (switchBtn && showFallback) switchBtn.classList.remove("hidden");
     box.classList.add(
       variant === "error" ? "is-error" : variant === "warn" ? "is-warn" : variant === "ok" ? "is-ok" : "is-probing"
     );
@@ -698,7 +827,7 @@
 
   function isGenericEventName(name) {
     const n = String(name || "").trim().toLowerCase();
-    return !n || n === "nouvel événement" || n === "new event" || n === "your project" || n === "mon projet";
+    return !n || n === "nouvel événement" || n === "new event" || n === "your project" || n === "votre projet" || n === "mon projet";
   }
 
   function createNewEventDirect() {
@@ -717,15 +846,15 @@
   async function pickSourceFolder() {
     try {
       const promptText = encodeURIComponent(t("prompt_pick_source"));
-      const res = await api(`/api/pick-folder?prompt=${promptText}`, { method: "POST" });
+      const res = await api(`/api/pick-source?prompt=${promptText}`, { method: "POST" });
       if (!res.cancelled && res.path) {
         setSourceTypeUI("folder");
         $("ev-source-folder").value = res.path;
         $("hero-source-input").value = res.path;
         setProbeStatus("", "hidden");
-        const folderName = res.path.replace(/[/\\]+$/, "").split(/[/\\]/).pop() || "";
-        if (folderName && isGenericEventName($("ev-name").value)) {
-          $("ev-name").value = folderName.replace(/[_-]+/g, " ").trim();
+        const baseName = (res.path.replace(/[/\\]+$/, "").split(/[/\\]/).pop() || "").replace(/\.zip$/i, "");
+        if (baseName && isGenericEventName($("ev-name").value)) {
+          $("ev-name").value = baseName.replace(/[_-]+/g, " ").trim();
         }
         if (activeEvent()) {
           await saveActiveEvent(true);
@@ -736,18 +865,26 @@
     }
   }
 
-  async function doGeoSearch() {
+  let geoSearchSeq = 0;
+  let geoDebounceTimer = null;
+
+  async function doGeoSearch({ silent = false } = {}) {
     const q = $("geo-search-input").value.trim();
+    const box = $("geo-results");
     if (q.length < 2) {
-      showToast(t("geo_min_chars"), true);
+      if (!silent) showToast(t("geo_min_chars"), true);
+      else box.classList.add("hidden");
       return;
     }
+    const seq = ++geoSearchSeq;
     const btn = $("btn-geo-search");
-    btn.disabled = true;
-    btn.textContent = t("btn_searching");
+    if (!silent) {
+      btn.disabled = true;
+      btn.textContent = t("btn_searching");
+    }
     try {
       const items = await api(`/api/geocode?q=${encodeURIComponent(q)}`);
-      const box = $("geo-results");
+      if (seq !== geoSearchSeq) return;
       box.innerHTML = "";
       if (!items.length) {
         box.innerHTML = `<div class="geo-option"><span>${t("geo_no_results")}</span></div>`;
@@ -755,7 +892,7 @@
         for (const item of items) {
           box.appendChild(
             createGeoOption(item, (picked) => {
-              $("ev-loc-label").value = picked.short_name;
+              $("geo-search-input").value = picked.short_name;
               $("ev-loc-lat").value = picked.lat;
               $("ev-loc-lon").value = picked.lon;
               box.classList.add("hidden");
@@ -766,10 +903,12 @@
       }
       box.classList.remove("hidden");
     } catch (err) {
-      showToast(err.message, true);
+      if (!silent && seq === geoSearchSeq) showToast(err.message, true);
     } finally {
-      btn.disabled = false;
-      btn.textContent = t("btn_search");
+      if (!silent) {
+        btn.disabled = false;
+        btn.textContent = t("btn_search");
+      }
     }
   }
 
@@ -782,7 +921,13 @@
       await saveActiveEvent(true);
       goToStep(2);
     });
-    $("btn-step1-next").addEventListener("click", proceedFromStep1);
+    $("btn-step1-next").addEventListener("click", () => {
+      if (currentSourceType() === "folder" && !$("hero-source-input").value.trim()) {
+        pickSourceFolder();
+        return;
+      }
+      proceedFromStep1();
+    });
     $("btn-step2-next").addEventListener("click", async () => {
       await saveActiveEvent(true);
       const ev = activeEvent();
@@ -807,26 +952,124 @@
       setProbeStatus("", "hidden");
       if (currentSourceType() === "folder") $("ev-source-folder").value = val;
       else $("ev-source-url").value = val;
+      syncStep1PrimaryButton();
     });
     $("hero-source-input").addEventListener("keydown", async (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        await proceedFromStep1();
+        if (currentSourceType() === "folder" && !$("hero-source-input").value.trim()) {
+          await pickSourceFolder();
+        } else {
+          await proceedFromStep1();
+        }
       }
     });
-    $("ev-source-url").addEventListener("input", () => { $("hero-source-input").value = $("ev-source-url").value; });
-    $("ev-source-folder").addEventListener("input", () => { $("hero-source-input").value = $("ev-source-folder").value; });
+    $("ev-source-url").addEventListener("input", () => { $("hero-source-input").value = $("ev-source-url").value; syncStep1PrimaryButton(); });
+    $("ev-source-folder").addEventListener("input", () => { $("hero-source-input").value = $("ev-source-folder").value; syncStep1PrimaryButton(); });
+
+    const heroPill = $("hero-source-pill");
+    if (heroPill) {
+      let pillDragDepth = 0;
+      heroPill.addEventListener("dragenter", (e) => {
+        e.preventDefault();
+        pillDragDepth += 1;
+        heroPill.classList.add("is-dragover");
+      });
+      heroPill.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        heroPill.classList.add("is-dragover");
+      });
+      heroPill.addEventListener("dragleave", () => {
+        pillDragDepth = Math.max(0, pillDragDepth - 1);
+        if (pillDragDepth === 0) heroPill.classList.remove("is-dragover");
+      });
+      heroPill.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        pillDragDepth = 0;
+        heroPill.classList.remove("is-dragover");
+        const dt = e.dataTransfer;
+        if (!dt) return;
+        const files = dt.files ? Array.from(dt.files) : [];
+        const zipFile = files.find((f) => /\.zip$/i.test(f.name || ""));
+        if (zipFile) {
+          setSourceTypeUI("folder");
+          if (zipFile.path) {
+            $("ev-source-folder").value = zipFile.path;
+            $("hero-source-input").value = zipFile.path;
+            syncStep1PrimaryButton();
+            return;
+          }
+          showToast(t("toast_zip_uploading"), false, { persistent: true, loading: true });
+          try {
+            const fd = new FormData();
+            fd.append("file", zipFile);
+            const up = await api("/api/upload-zip", { method: "POST", body: fd });
+            if (up && up.path) {
+              $("ev-source-folder").value = up.path;
+              $("hero-source-input").value = up.path;
+              if (up.suggested_title && isGenericEventName($("ev-name").value)) {
+                $("ev-name").value = up.suggested_title;
+              }
+              syncStep1PrimaryButton();
+              showToast(t("toast_zip_dropped_ok", { count: up.photo_count || 0 }));
+            }
+          } catch (err) {
+            showToast(err.message, true, { dismissible: true });
+          }
+          return;
+        }
+        const rawUri = (dt.getData("text/uri-list") || dt.getData("text/plain") || "").trim();
+        if (rawUri && !/^https?:\/\//i.test(rawUri)) {
+          const cleanPath = rawUri.replace(/^file:\/\//i, "").split("\n")[0].trim();
+          const decodedPath = decodeURIComponent(cleanPath);
+          setSourceTypeUI("folder");
+          $("ev-source-folder").value = decodedPath;
+          $("hero-source-input").value = decodedPath;
+          syncStep1PrimaryButton();
+          return;
+        }
+        if (files.length > 0) {
+          setSourceTypeUI("folder");
+          const first = files[0];
+          if (first.path) {
+            $("ev-source-folder").value = first.path;
+            $("hero-source-input").value = first.path;
+            syncStep1PrimaryButton();
+          } else {
+            showToast(t("toast_drop_folder_hint"), false, { dismissible: true });
+          }
+        }
+      });
+    }
 
     document.querySelectorAll(".seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const mode = btn.dataset.sourceType;
         setSourceTypeUI(mode);
         $("hero-source-input").value = mode === "folder" ? $("ev-source-folder").value : $("ev-source-url").value;
+        syncStep1PrimaryButton();
       });
     });
 
-    $("btn-hero-pick-folder").addEventListener("click", pickSourceFolder);
     $("btn-pick-source-folder").addEventListener("click", pickSourceFolder);
+    if ($("btn-probe-switch-local")) {
+      $("btn-probe-switch-local").addEventListener("click", () => {
+        setSourceTypeUI("folder");
+        setProbeStatus("", "hidden");
+        $("hero-source-input").value = $("ev-source-folder").value || "";
+        $("hero-source-input").focus();
+      });
+    }
+    $("geo-search-input").addEventListener("input", () => {
+      clearTimeout(geoDebounceTimer);
+      const q = $("geo-search-input").value.trim();
+      if (q.length < 3) {
+        $("geo-results").classList.add("hidden");
+        return;
+      }
+      geoDebounceTimer = setTimeout(() => doGeoSearch({ silent: true }), 350);
+    });
 
     $("btn-new-event").addEventListener("click", createNewEventDirect);
     $("btn-delete-event").addEventListener("click", async () => {
@@ -839,7 +1082,7 @@
 
     $("ev-name").addEventListener("input", () => {
       updateOutputTreePreview();
-      const liveTitle = $("ev-name").value.trim() || "Your Project";
+      const liveTitle = $("ev-name").value.trim() || t("default_hero_title");
       $("active-event-heading").textContent = liveTitle;
     });
     $("ev-output-dir").addEventListener("input", updateOutputTreePreview);
@@ -858,10 +1101,10 @@
       }
     });
 
-    $("ev-gps-toggle").addEventListener("change", updateGpsSummary);
-    $("ev-loc-label").addEventListener("input", updateGpsSummary);
-    $("ev-loc-lat").addEventListener("input", updateGpsSummary);
-    $("ev-loc-lon").addEventListener("input", updateGpsSummary);
+    $("ev-gps-toggle").addEventListener("change", () => updateGpsSummary());
+    $("geo-search-input").addEventListener("input", () => updateGpsSummary({ skipMapSync: true }));
+    $("ev-loc-lat").addEventListener("input", () => updateGpsSummary());
+    $("ev-loc-lon").addEventListener("input", () => updateGpsSummary());
 
     $("ev-date-toggle").addEventListener("change", () => {
       if ($("ev-date-toggle").checked && !$("ev-start-date").value) {
@@ -980,6 +1223,7 @@
     createNewEventDirect,
     saveActiveEvent,
     closeAccessModal,
+    resizeSettingsMap,
     bindEventsHandlers,
   });
 })();

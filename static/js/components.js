@@ -274,7 +274,7 @@
     return card;
   }
 
-  function createResultPhotoCard(match, index, { eventId, t, onOpenLightbox, onRemove }) {
+  function createResultPhotoCard(match, index, { eventId, t, onOpenLightbox, onRemove, onOpenBurst }) {
     const card = document.createElement("article");
     card.className = "photo-card";
     card.style.setProperty("--stagger-i", String(Math.min(index, 20)));
@@ -321,13 +321,20 @@
     const tagsPill = appliedTags.length
       ? `<span class="card-tag card-tag-tags" title="${escapeHtml(appliedTags.join(", "))}">${escapeHtml(appliedTags.slice(0, 2).join(" · ") + (appliedTags.length > 2 ? ` +${appliedTags.length - 2}` : ""))}</span>`
       : "";
+    const burstBtnHtml =
+      onOpenBurst && match.burst_group_id && match.burst_size >= 2
+        ? `<button type="button" class="card-tag card-tag-burst" data-burst-id="${escapeHtml(match.burst_group_id)}">${escapeHtml(t("badge_burst", { n: match.burst_size }))}</button>`
+        : "";
 
+    const imgLoading = index < 8 ? "eager" : "lazy";
+    const imgPriority = index < 8 ? "high" : "auto";
     card.innerHTML = `
-      <button class="photo-thumb-btn" type="button">
-        <img src="${previewUrl}" alt="${escapeHtml(match.filename)}" loading="lazy" />
+      <button class="photo-thumb-btn is-loading" type="button">
+        <img src="${previewUrl}" alt="${escapeHtml(match.filename)}" loading="${imgLoading}" decoding="async" fetchpriority="${imgPriority}" />
       </button>
       <div class="photo-top-tags">
         <span class="card-tag">${(match.score * 100).toFixed(0)} %</span>
+        ${burstBtnHtml}
         ${reasonTag}
         ${tagsPill}
         ${gpsLabel ? `<span class="card-tag card-tag-gps">${escapeHtml(gpsLabel)}</span>` : ""}
@@ -346,7 +353,25 @@
       </div>
     `;
 
-    card.querySelector(".photo-thumb-btn").addEventListener("click", () => onOpenLightbox(index));
+    const thumbBtn = card.querySelector(".photo-thumb-btn");
+    const thumbImg = thumbBtn && thumbBtn.querySelector("img");
+    if (thumbBtn && thumbImg) {
+      const clearLoad = () => thumbBtn.classList.remove("is-loading");
+      if (thumbImg.complete && thumbImg.naturalWidth > 0) {
+        clearLoad();
+      } else {
+        thumbImg.addEventListener("load", clearLoad, { once: true });
+        thumbImg.addEventListener("error", clearLoad, { once: true });
+      }
+      thumbBtn.addEventListener("click", () => onOpenLightbox(index));
+    }
+    const burstBtn = card.querySelector(".card-tag-burst");
+    if (burstBtn && onOpenBurst) {
+      burstBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onOpenBurst(match.burst_group_id);
+      });
+    }
     const remBtn = card.querySelector(".remove-match-btn");
     if (remBtn && onRemove) {
       remBtn.addEventListener("click", (e) => {

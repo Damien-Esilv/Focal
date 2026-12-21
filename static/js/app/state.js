@@ -32,6 +32,8 @@
     lightboxPanY: 0,
     lightboxMode: "results",
     facePicker: null,
+    activeClusterLightbox: null,
+    lightboxInfoOpen: false,
     serverOnline: true,
     newPersonKind: "person",
     newPetOwnerIds: [],
@@ -48,25 +50,94 @@
   const $ = (id) => document.getElementById(id);
 
   let toastTimer = null;
-  function showToast(msg, isError = false, opts = {}) {
+  function hideToast() {
+    clearTimeout(toastTimer);
     const el = $("toast");
-    const persistent = Boolean(opts && opts.persistent);
+    if (el) el.classList.add("hidden");
+  }
+
+  function populateToastEl(el, msg, isError, opts, dismissFn) {
+    const dismissible = Boolean(opts && opts.dismissible);
     const loading = Boolean(opts && opts.loading);
+    const actionLabel = opts && opts.actionLabel ? String(opts.actionLabel) : "";
+    const onAction = opts && typeof opts.onAction === "function" ? opts.onAction : null;
     el.innerHTML = "";
     if (loading) {
       const spin = document.createElement("span");
       spin.className = "toast-spinner";
       spin.setAttribute("aria-hidden", "true");
-      const text = document.createElement("span");
-      text.textContent = msg;
-      el.append(spin, text);
-    } else {
-      el.textContent = msg;
+      el.appendChild(spin);
     }
-    el.className = "toast" + (isError ? " error" : "") + (loading ? " is-loading" : "");
+    const text = document.createElement("span");
+    text.className = "toast-body";
+    text.textContent = msg;
+    el.appendChild(text);
+
+    if (actionLabel && onAction) {
+      const actBtn = document.createElement("button");
+      actBtn.type = "button";
+      actBtn.className = "btn-wipe btn-wipe-red btn-sm toast-action-btn";
+      const lbl = document.createElement("span");
+      lbl.className = "btn-label";
+      lbl.textContent = actionLabel;
+      actBtn.appendChild(lbl);
+      actBtn.addEventListener("click", () => {
+        dismissFn();
+        onAction();
+      });
+      el.appendChild(actBtn);
+    }
+
+    if (dismissible) {
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "toast-close-btn";
+      closeBtn.setAttribute("aria-label", "Close");
+      const xSpan = document.createElement("span");
+      xSpan.className = "toast-close-x";
+      xSpan.textContent = "×";
+      closeBtn.appendChild(xSpan);
+      closeBtn.addEventListener("click", dismissFn);
+      el.appendChild(closeBtn);
+    }
+
+    el.className =
+      "toast" +
+      (isError ? " error" : "") +
+      (loading ? " is-loading" : "") +
+      (dismissible ? " is-dismissible" : "");
+  }
+
+  function showToast(msg, isError = false, opts = {}) {
+    if (opts && opts.stack) {
+      const stack = $("toast-stack");
+      if (stack) {
+        const node = document.createElement("div");
+        node.setAttribute("role", "status");
+        let itemTimer = null;
+        const dismiss = () => {
+          clearTimeout(itemTimer);
+          node.remove();
+        };
+        populateToastEl(node, msg, isError, opts, dismiss);
+        stack.appendChild(node);
+        if (!opts.persistent) {
+          const dur = Number(opts.duration) > 0 ? Number(opts.duration) : 5000;
+          itemTimer = setTimeout(dismiss, dur);
+        }
+        return;
+      }
+    }
+
+    const el = $("toast");
+    const dismissible = Boolean(opts && opts.dismissible);
+    const hasExplicitDuration = Number(opts && opts.duration) > 0;
+    const persistent = Boolean((opts && opts.persistent) || (dismissible && !hasExplicitDuration));
+    populateToastEl(el, msg, isError, opts, hideToast);
     clearTimeout(toastTimer);
     if (!persistent) {
-      toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
+      const dur = hasExplicitDuration ? Number(opts.duration) : 3800;
+      toastTimer = setTimeout(() => el.classList.add("hidden"), dur);
     }
   }
 
@@ -116,7 +187,12 @@
     document.querySelectorAll(".step-pill").forEach((btn) => {
       btn.classList.toggle("active", Number(btn.dataset.gotoStep) === n);
     });
-    requestAnimationFrame(updateAllSliders);
+    requestAnimationFrame(() => {
+      updateAllSliders();
+      if (n === 3 && window.FocalApp && typeof window.FocalApp.resizeSettingsMap === "function") {
+        window.FocalApp.resizeSettingsMap();
+      }
+    });
     window.scrollTo({ top: 0, behavior: "instant" });
   }
 
@@ -124,9 +200,13 @@
     const settingsOpen = !$("settings-modal").classList.contains("hidden");
     const accessOpen = !$("access-code-modal").classList.contains("hidden");
     const lightboxOpen = !$("lightbox").classList.contains("hidden");
+    const burstEl = $("burst-picker-modal");
+    const burstOpen = Boolean(burstEl && !burstEl.classList.contains("hidden"));
+    const guideEl = $("guide-modal");
+    const guideOpen = Boolean(guideEl && !guideEl.classList.contains("hidden"));
     const dialogEl = $("app-dialog-modal");
     const dialogOpen = Boolean(dialogEl && !dialogEl.classList.contains("hidden"));
-    const locked = Boolean(state.drawerOpen || settingsOpen || accessOpen || lightboxOpen || dialogOpen);
+    const locked = Boolean(state.drawerOpen || settingsOpen || accessOpen || lightboxOpen || burstOpen || guideOpen || dialogOpen);
     document.documentElement.classList.toggle("modal-scroll-locked", locked);
     document.body.classList.toggle("modal-scroll-locked", locked);
   }

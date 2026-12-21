@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -62,7 +63,25 @@ def _default_date_config(_event_id: str | None = None) -> dict[str, Any]:
         "end_date": "",
         "end_time": "05:00",
         "mode": "fix_missing_or_suspect",
+        "camera_offsets": {},
     }
+
+
+def _normalize_camera_offsets(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        key = str(k or "").strip()
+        if not key:
+            continue
+        try:
+            iv = int(v)
+        except (ValueError, TypeError):
+            continue
+        if -1440 <= iv <= 1440 and iv != 0:
+            out[key] = iv
+    return out
 
 
 def _normalize_date_config(raw: dict[str, Any] | None, event_id: str | None = None) -> dict[str, Any]:
@@ -79,28 +98,150 @@ def _normalize_date_config(raw: dict[str, Any] | None, event_id: str | None = No
         "end_date": str(raw.get("end_date") or "").strip(),
         "end_time": str(raw.get("end_time") or "05:00").strip() or "05:00",
         "mode": mode,
+        "camera_offsets": _normalize_camera_offsets(raw.get("camera_offsets")),
     }
+
+
+def _db_path() -> Path:
+    """Derive SQLite DB path from STATE_FILE so isolated test monkeypatches work automatically."""
+    return STATE_FILE.with_suffix(".db")
+
+
+def _connect_db() -> sqlite3.Connection:
+    db = _db_path()
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db), timeout=10.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS events (
+            id TEXT PRIMARY KEY,
+            ord INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS people (
+            id TEXT PRIMARY KEY,
+            ord INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS event_results (
+            event_id TEXT PRIMARY KEY,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        """
+    )
+    return conn
+
+
+def _write_state_to_conn(conn: sqlite3.Connection, state: dict[str, Any]) -> None:
+    with conn:
+        conn.execute("DELETE FROM events")
+        for idx, ev in enumerate(state.get("events") or []):
+            if isinstance(ev, dict) and ev.get("id"):
+                conn.execute(
+                    "INSERT INTO events (id, ord, data) VALUES (?, ?, ?)",
+                    (str(ev["id"]), idx, json.dumps(ev, ensure_ascii=False)),
+                )
+        conn.execute("DELETE FROM people")
+        for idx, p in enumerate(state.get("people") or []):
+            if isinstance(p, dict) and p.get("id"):
+                conn.execute(
+                    "INSERT INTO people (id, ord, data) VALUES (?, ?, ?)",
+                    (str(p["id"]), idx, json.dumps(p, ensure_ascii=False)),
+                )
+        conn.execute("DELETE FROM settings")
+        for k, v in (state.get("settings") or {}).items():
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?)",
+                (str(k), json.dumps(v, ensure_ascii=False)),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')"
+        )
+
+
+def _migrate_legacy_json_if_needed() -> None:
+    """Atomically import legacy state.json (+ results/*.json) into SQLite WAL once, keeping a .migrated.bak backup."""
+    db = _db_path()
+    if db.exists() or not STATE_FILE.exists():
+        return
+    try:
+        with STATE_FILE.open("r", encoding="utf-8") as f:
+            legacy_state = json.load(f)
+    except Exception:
+        legacy_state = _seed_default_state()
+    if not isinstance(legacy_state, dict):
+        legacy_state = _seed_default_state()
+
+    conn = _connect_db()
+    try:
+        _write_state_to_conn(conn, legacy_state)
+        if RESULTS_DIR.exists():
+            with conn:
+                for rfile in RESULTS_DIR.glob("*.json"):
+                    if rfile.name.endswith(".tmp"):
+                        continue
+                    try:
+                        raw = rfile.read_text(encoding="utf-8")
+                        json.loads(raw)
+                        conn.execute(
+                            "INSERT OR REPLACE INTO event_results (event_id, data) VALUES (?, ?)",
+                            (rfile.stem, raw),
+                        )
+                    except Exception:
+                        pass
+    finally:
+        conn.close()
+
+    try:
+        bak_path = STATE_FILE.with_name(STATE_FILE.name + ".migrated.bak")
+        if not bak_path.exists():
+            STATE_FILE.replace(bak_path)
+    except OSError:
+        pass
 
 
 def load_state() -> dict[str, Any]:
     with _state_lock:
         ensure_data_dirs()
-        if not STATE_FILE.exists():
+        _migrate_legacy_json_if_needed()
+        db = _db_path()
+        if not db.exists():
             state = _seed_default_state()
             save_state(state)
             return state
-        with STATE_FILE.open("r", encoding="utf-8") as f:
-            state = json.load(f)
-        state.setdefault("events", [])
-        state.setdefault("people", [])
-        settings = state.setdefault("settings", {})
-        if not isinstance(settings, dict):
-            settings = _default_settings()
-            state["settings"] = settings
-        settings.setdefault("auto_clear_cache_on_exit", True)
+        conn = _connect_db()
+        try:
+            events = [json.loads(row[0]) for row in conn.execute("SELECT data FROM events ORDER BY ord ASC")]
+            people = [json.loads(row[0]) for row in conn.execute("SELECT data FROM people ORDER BY ord ASC")]
+            settings: dict[str, Any] = {}
+            for k, v in conn.execute("SELECT key, value FROM settings"):
+                try:
+                    settings[k] = json.loads(v)
+                except Exception:
+                    settings[k] = v
+        finally:
+            conn.close()
+
+        state: dict[str, Any] = {
+            "events": events,
+            "people": people,
+            "settings": settings if isinstance(settings, dict) else _default_settings(),
+        }
+        state["settings"].setdefault("auto_clear_cache_on_exit", True)
+        state["settings"].setdefault("pet_reid_variant", "base")
         for ev in state["events"]:
-            if "date_config" not in ev:
-                ev["date_config"] = _default_date_config(ev.get("id"))
+            ev["date_config"] = _normalize_date_config(ev.get("date_config"), ev.get("id"))
             if "subgalleries" not in ev or not isinstance(ev["subgalleries"], list):
                 ev["subgalleries"] = []
             if "selected_subgalleries" not in ev or not isinstance(ev["selected_subgalleries"], list):
@@ -109,6 +250,8 @@ def load_state() -> dict[str, Any]:
                 ]
             ev.setdefault("filter_blurry", False)
             ev.setdefault("filter_duplicates", False)
+            if ev.get("cluster_mode") not in ("off", "cooccurring", "all"):
+                ev["cluster_mode"] = "cooccurring"
             ev.setdefault("probe_warning", "")
         return state
 
@@ -116,10 +259,11 @@ def load_state() -> dict[str, Any]:
 def save_state(state: dict[str, Any]) -> None:
     with _state_lock:
         ensure_data_dirs()
-        tmp_path = STATE_FILE.with_suffix(".json.tmp")
-        with tmp_path.open("w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, STATE_FILE)
+        conn = _connect_db()
+        try:
+            _write_state_to_conn(conn, state)
+        finally:
+            conn.close()
 
 
 def get_person_dir(person_id: str) -> Path:
@@ -154,6 +298,21 @@ def get_event_results_path(event_id: str) -> Path:
 
 
 def load_event_results(event_id: str) -> dict[str, Any] | None:
+    with _state_lock:
+        _migrate_legacy_json_if_needed()
+        if _db_path().exists():
+            conn = _connect_db()
+            try:
+                row = conn.execute(
+                    "SELECT data FROM event_results WHERE event_id = ?",
+                    (event_id,),
+                ).fetchone()
+                if row is not None:
+                    return json.loads(row[0])
+            except Exception:
+                pass
+            finally:
+                conn.close()
     path = get_event_results_path(event_id)
     if not path.exists():
         legacy = CACHE_DIR / event_id / "results.json"
@@ -169,37 +328,106 @@ def load_event_results(event_id: str) -> dict[str, Any] | None:
 
 
 def save_event_results(event_id: str, results: dict[str, Any]) -> None:
-    path = get_event_results_path(event_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".json.tmp")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(results, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
+    with _state_lock:
+        ensure_data_dirs()
+        conn = _connect_db()
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO event_results (event_id, data) VALUES (?, ?)",
+                    (event_id, json.dumps(results, ensure_ascii=False)),
+                )
+        finally:
+            conn.close()
 
 
 def get_event_cache_state_path(event_id: str) -> Path:
     return get_event_cache_dir(event_id) / ".cache_state.json"
 
 
-def set_event_download_complete(event_id: str, complete: bool) -> None:
-    """Persist whether an event's gallery download finished 100% cleanly."""
+def build_event_source_signature(event: dict[str, Any]) -> str:
+    """Build a canonical signature of an event's source inputs to detect whether cached photos can be reused."""
+    source_type = event.get("source_type", "url")
+    source = (event.get("source") or "").strip()
+    payload: dict[str, Any] = {
+        "source_type": source_type,
+        "source": source,
+        "selected_quality": event.get("selected_quality") or "best",
+        "selected_subgalleries": sorted(
+            str(u).strip() for u in (event.get("selected_subgalleries") or []) if str(u).strip()
+        ),
+    }
+    if source_type == "folder" and source:
+        try:
+            p = Path(source).expanduser()
+            if p.is_file() and p.suffix.lower() == ".zip":
+                st = p.stat()
+                payload["zip_mtime_ns"] = st.st_mtime_ns
+                payload["zip_size"] = st.st_size
+        except OSError:
+            pass
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
+def set_event_download_complete(
+    event_id: str,
+    complete: bool,
+    source_signature: str | None = None,
+) -> None:
+    """Persist whether an event's gallery download finished 100% cleanly and its source signature."""
     path = get_event_cache_state_path(event_id)
     tmp_path = path.with_suffix(".tmp")
     with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump({"download_complete": bool(complete)}, f)
+        json.dump(
+            {
+                "download_complete": bool(complete),
+                "source_signature": source_signature,
+                "source_changed": False,
+            },
+            f,
+        )
     os.replace(tmp_path, path)
+
+
+def get_event_cache_state(event_id: str) -> dict[str, Any]:
+    """Return the persisted cache state dictionary for an event."""
+    path = get_event_cache_state_path(event_id)
+    if not path.exists():
+        return {"download_complete": True, "source_signature": None, "source_changed": False}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"download_complete": False, "source_signature": None, "source_changed": False}
+        return {
+            "download_complete": bool(data.get("download_complete", False)),
+            "source_signature": data.get("source_signature"),
+            "source_changed": bool(data.get("source_changed", False)),
+        }
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return {"download_complete": False, "source_signature": None, "source_changed": False}
+
+
+def _mark_event_cache_source_changed(event_id: str) -> None:
+    """Mark an existing cache state as source_changed=True without deleting cached files prematurely."""
+    path = CACHE_DIR / event_id / ".cache_state.json"
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        data["source_changed"] = True
+        tmp_path = path.with_suffix(".tmp")
+        with tmp_path.open("w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp_path, path)
+    except (OSError, json.JSONDecodeError):
+        pass
 
 
 def is_event_download_complete(event_id: str) -> bool:
     """Return False if the event cache has an explicit incomplete/corrupt download marker."""
-    path = get_event_cache_state_path(event_id)
-    if not path.exists():
-        return True
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return bool(data.get("download_complete", False))
-    except (OSError, json.JSONDecodeError, AttributeError):
-        return False
+    return bool(get_event_cache_state(event_id).get("download_complete", False))
 
 
 def cleanup_incomplete_artifacts() -> dict[str, int]:
@@ -234,6 +462,9 @@ def cleanup_incomplete_artifacts() -> dict[str, int]:
     valid_event_ids = {ev.get("id") for ev in list_events() if isinstance(ev, dict) and ev.get("id")}
     for child in list(CACHE_DIR.iterdir()):
         if child.name == "_ort_cache":
+            continue
+        if child.name == "_trash_people":
+            shutil.rmtree(child, ignore_errors=True)
             continue
         if child.is_dir():
             if child.name not in valid_event_ids:
@@ -429,6 +660,7 @@ def create_event(payload: dict[str, Any]) -> dict[str, Any]:
             "selected_subgalleries": selected_subgalleries,
             "filter_blurry": bool(payload.get("filter_blurry", False)),
             "filter_duplicates": bool(payload.get("filter_duplicates", False)),
+            "cluster_mode": payload.get("cluster_mode") if payload.get("cluster_mode") in ("off", "cooccurring", "all") else "cooccurring",
             "probe_warning": str(payload.get("probe_warning") or ""),
             "access_code": str(payload.get("access_code") or ""),
             "selected_person_ids": list(payload.get("selected_person_ids") or [p["id"] for p in state["people"]]),
@@ -444,10 +676,17 @@ def create_event(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def update_event(event_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    source_changed = False
     with _state_lock:
         state = load_state()
         for idx, ev in enumerate(state["events"]):
             if ev["id"] == event_id:
+                old_source_tuple = (
+                    ev.get("source_type", "url"),
+                    (ev.get("source") or "").strip(),
+                    ev.get("selected_quality") or "best",
+                    sorted(str(u).strip() for u in (ev.get("selected_subgalleries") or []) if str(u).strip()),
+                )
                 if "name" in payload:
                     ev["name"] = (payload["name"] or "Sans nom").strip() or "Sans nom"
                 if "source_type" in payload and payload["source_type"] in ("url", "folder"):
@@ -483,6 +722,8 @@ def update_event(event_id: str, payload: dict[str, Any]) -> dict[str, Any] | Non
                     ev["filter_blurry"] = bool(payload["filter_blurry"])
                 if "filter_duplicates" in payload and payload["filter_duplicates"] is not None:
                     ev["filter_duplicates"] = bool(payload["filter_duplicates"])
+                if "cluster_mode" in payload and payload["cluster_mode"] in ("off", "cooccurring", "all"):
+                    ev["cluster_mode"] = payload["cluster_mode"]
                 if "probe_warning" in payload and payload["probe_warning"] is not None:
                     ev["probe_warning"] = str(payload["probe_warning"])
                 if "access_code" in payload and payload["access_code"] is not None:
@@ -491,9 +732,18 @@ def update_event(event_id: str, payload: dict[str, Any]) -> dict[str, Any] | Non
                     ev["selected_person_ids"] = [str(pid) for pid in payload["selected_person_ids"]]
                 if "last_run_at" in payload:
                     ev["last_run_at"] = payload["last_run_at"]
+                new_source_tuple = (
+                    ev.get("source_type", "url"),
+                    (ev.get("source") or "").strip(),
+                    ev.get("selected_quality") or "best",
+                    sorted(str(u).strip() for u in (ev.get("selected_subgalleries") or []) if str(u).strip()),
+                )
+                source_changed = new_source_tuple != old_source_tuple
                 ev["updated_at"] = now_iso()
                 state["events"][idx] = ev
                 save_state(state)
+                if source_changed:
+                    _mark_event_cache_source_changed(event_id)
                 result = dict(ev)
                 result["cache_stats"] = get_event_cache_stats(event_id)
                 return result
@@ -508,6 +758,12 @@ def delete_event(event_id: str) -> bool:
         if len(state["events"]) == before:
             return False
         save_state(state)
+        conn = _connect_db()
+        try:
+            with conn:
+                conn.execute("DELETE FROM event_results WHERE event_id = ?", (event_id,))
+        finally:
+            conn.close()
     clear_event_cache(event_id)
     results_file = RESULTS_DIR / f"{event_id}.json"
     if results_file.exists():
@@ -642,6 +898,113 @@ def remove_person_photo_record(person_id: str, filename: str) -> dict[str, Any] 
                     target.unlink(missing_ok=True)
                 return dict(p)
         return None
+
+
+def _trash_people_dir() -> Path:
+    d = CACHE_DIR / "_trash_people"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def trash_person(person_id: str) -> dict[str, Any] | None:
+    """Soft-delete a person to CACHE_DIR/_trash_people/<id> so it can be restored via Undo."""
+    with _state_lock:
+        state = load_state()
+        target_idx = -1
+        target_person: dict[str, Any] | None = None
+        for idx, p in enumerate(state["people"]):
+            if p.get("id") == person_id:
+                target_idx = idx
+                target_person = dict(p)
+                break
+        if target_person is None:
+            return None
+        selected_event_ids = [
+            str(ev["id"])
+            for ev in state["events"]
+            if person_id in (ev.get("selected_person_ids") or [])
+        ]
+        owner_pet_ids = [
+            str(other["id"])
+            for other in state["people"]
+            if other.get("id") != person_id and person_id in (other.get("owner_person_ids") or [])
+        ]
+        state["people"] = [p for p in state["people"] if p.get("id") != person_id]
+        for ev in state["events"]:
+            ev["selected_person_ids"] = [pid for pid in ev.get("selected_person_ids", []) if pid != person_id]
+        for other in state["people"]:
+            if isinstance(other.get("owner_person_ids"), list):
+                other["owner_person_ids"] = [oid for oid in other["owner_person_ids"] if oid != person_id]
+        save_state(state)
+
+    trash_root = _trash_people_dir()
+    trash_dir = trash_root / person_id
+    if trash_dir.exists():
+        shutil.rmtree(trash_dir, ignore_errors=True)
+    pdir = PEOPLE_DIR / person_id
+    if pdir.exists():
+        shutil.move(str(pdir), str(trash_dir))
+    else:
+        trash_dir.mkdir(parents=True, exist_ok=True)
+
+    meta_path = trash_dir / ".trash_meta.json"
+    tmp_path = trash_dir / ".trash_meta.tmp"
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "person": target_person,
+                "index": target_idx,
+                "selected_event_ids": selected_event_ids,
+                "owner_pet_ids": owner_pet_ids,
+            },
+            f,
+            ensure_ascii=False,
+        )
+    os.replace(tmp_path, meta_path)
+    return {"id": person_id, "name": target_person.get("name", "")}
+
+
+def restore_person(person_id: str) -> dict[str, Any] | None:
+    """Restore a soft-deleted person (files, embeddings, event selections & pet owner links)."""
+    trash_dir = CACHE_DIR / "_trash_people" / person_id
+    meta_path = trash_dir / ".trash_meta.json"
+    if not trash_dir.exists() or not meta_path.exists():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    person = meta.get("person")
+    if not isinstance(person, dict) or person.get("id") != person_id:
+        return None
+    orig_index = int(meta.get("index", 0))
+    selected_event_ids = set(str(eid) for eid in (meta.get("selected_event_ids") or []))
+    owner_pet_ids = set(str(pid) for pid in (meta.get("owner_pet_ids") or []))
+
+    meta_path.unlink(missing_ok=True)
+    pdir = PEOPLE_DIR / person_id
+    if pdir.exists():
+        shutil.rmtree(pdir, ignore_errors=True)
+    PEOPLE_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(trash_dir), str(pdir))
+
+    with _state_lock:
+        state = load_state()
+        if not any(p.get("id") == person_id for p in state["people"]):
+            insert_at = min(max(0, orig_index), len(state["people"]))
+            state["people"].insert(insert_at, person)
+        for ev in state["events"]:
+            if ev.get("id") in selected_event_ids:
+                sel = ev.setdefault("selected_person_ids", [])
+                if person_id not in sel:
+                    sel.append(person_id)
+        for other in state["people"]:
+            if other.get("id") in owner_pet_ids:
+                owners = other.setdefault("owner_person_ids", [])
+                if person_id not in owners:
+                    owners.append(person_id)
+        save_state(state)
+    return _normalize_person(person)
 
 
 def delete_person(person_id: str) -> bool:

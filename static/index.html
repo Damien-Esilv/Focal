@@ -43,7 +43,6 @@
         <button type="button" class="step-pill" data-goto-step="2">
           <span class="step-num">02</span>
           <span data-i18n="nav_people">People</span>
-          <span id="tab-people-count" class="step-badge">0</span>
         </button>
         <button type="button" class="step-pill" data-goto-step="3">
           <span class="step-num">03</span>
@@ -52,7 +51,6 @@
         <button type="button" class="step-pill" data-goto-step="4">
           <span class="step-num">04</span>
           <span data-i18n="nav_results">Results</span>
-          <span id="tab-matches-count" class="step-badge">0</span>
         </button>
       </nav>
 
@@ -139,6 +137,7 @@
     <ul id="event-list" class="event-list" role="listbox" aria-label="Events"></ul>
 
     <div class="drawer-footer">
+      <button id="btn-open-guide" class="btn-outline-light btn-drawer-settings" type="button" data-i18n="btn_open_guide">Guide &amp; Tips</button>
       <button id="btn-open-settings" class="btn-outline-light btn-drawer-settings" type="button" data-i18n="btn_open_settings">Settings &amp; AI Models</button>
       <div class="drawer-version-row">
         <span id="drawer-app-version" class="drawer-version-text"></span>
@@ -193,21 +192,25 @@
 
         <!-- Signature Translucent Frosted Pill Bar -->
         <div class="frosted-pill-wrap">
-          <div class="frosted-pill">
+          <div class="frosted-pill" id="hero-source-pill">
+            <span id="hero-drop-cue" class="hero-drop-cue hidden" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d="M7 2.2v7.2M3.6 6.6L7 10l3.4-3.4M2.5 11.8h9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
             <label class="sr-only" for="hero-source-input" data-i18n="label_source_url">Photo gallery URL</label>
             <input
               id="hero-source-input"
               type="text"
               class="frosted-input"
-              data-i18n-placeholder="ph_hero_source"
-              placeholder="Paste a gallery URL (https://…) or choose a local folder"
+              data-i18n-placeholder="ph_hero_source_url"
+              placeholder="Paste a photo gallery URL (https://…)"
             />
             <div class="frosted-actions">
-              <button id="btn-hero-pick-folder" class="btn-ghost-light hidden" type="button" data-i18n="btn_browse">Browse…</button>
               <button id="btn-step1-next" class="btn-wipe btn-wipe-red" type="button">
                 <span class="btn-label">
-                  <span data-i18n="btn_continue">Continue</span>
-                  <span class="arrow-nudge" aria-hidden="true">→</span>
+                  <span id="btn-step1-next-label" data-i18n="btn_continue">Continue</span>
+                  <span id="btn-step1-next-arrow" class="arrow-nudge" aria-hidden="true">→</span>
                 </span>
               </button>
             </div>
@@ -215,6 +218,7 @@
           <div id="probe-status-box" class="probe-status-box hidden" role="status" aria-live="polite">
             <span class="dot dot-red probe-pulse-dot" aria-hidden="true"></span>
             <span id="probe-status-text"></span>
+            <button id="btn-probe-switch-local" class="btn-ghost-light btn-xs hidden" type="button" data-i18n="btn_switch_local_zip">Import folder / ZIP →</button>
           </div>
           <div class="hero-meta-strip">
             <span id="cache-stats-text" class="meta-subtle"></span>
@@ -274,7 +278,7 @@
             <div class="field composer-drop-col">
               <label for="new-person-files" data-i18n="label_person_files">Reference photos (local only)</label>
               <div class="dropzone-editorial" id="new-person-dropzone">
-                <input id="new-person-files" type="file" accept=".jpg,.jpeg,.png,.webp" multiple hidden />
+                <input id="new-person-files" type="file" accept=".jpg,.jpeg,.png,.webp,.heic,.heif,.avif" multiple hidden />
                 <label id="dropzone-empty-state" class="dropzone-empty-state" for="new-person-files">
                   <span class="dropzone-icon" aria-hidden="true">↑</span>
                   <span class="dropzone-copy">
@@ -312,6 +316,10 @@
                 <input id="new-person-name" type="text" class="input-light" data-i18n-placeholder="ph_person_name" placeholder="e.g. Alex, Sam, Camille…" />
               </div>
               <div id="new-pet-options" class="pet-options-box hidden">
+                <div id="new-pet-model-banner" class="pet-model-gate-banner hidden">
+                  <p id="new-pet-model-banner-text" class="pet-model-gate-text"></p>
+                  <button id="btn-new-pet-open-models" class="btn-outline-navy btn-sm" type="button" data-i18n="btn_open_pet_models">Open AI Models →</button>
+                </div>
                 <p class="pet-compat-note" data-i18n="pet_compat_note">Works best for telling individual dogs and cats apart (even within the same breed). For other animals (rabbits, horses…), detection works reliably, but the AI is less accurate at separating two near-identical individuals of the same species.</p>
                 <div class="field">
                   <div class="owners-head-row">
@@ -480,8 +488,8 @@
               </div>
 
               <div class="field">
-                <label for="ev-loc-label" class="label-light" data-i18n="label_loc_name">Selected place</label>
-                <input id="ev-loc-label" type="text" class="input-dark" data-i18n-placeholder="ph_loc_name" placeholder="Place name" />
+                <div id="settings-gps-map" class="settings-gps-map"></div>
+                <span class="hint-dark" data-i18n="gps_map_hint">Drag the red pin or click anywhere on the map to fine-tune the exact spot.</span>
               </div>
 
               <div class="grid-coords">
@@ -549,12 +557,18 @@
               </div>
 
               <div id="date-summary" class="info-strip-dark hidden"></div>
+
+              <div id="camera-offsets-wrap" class="field hidden">
+                <label class="label-light" data-i18n="label_camera_offsets">Per-camera clock offset (minutes)</label>
+                <div id="camera-offsets-list" class="camera-offsets-list"></div>
+                <span class="hint-dark" data-i18n="hint_camera_offsets">Fix a camera whose clock was off (e.g. -60 for -1h, +60 for +1h).</span>
+              </div>
             </div>
           </div>
         </div>
 
         <!-- Ruled Row 4: Sensitivity & Cache -->
-        <div class="ruled-row ruled-row-last">
+        <div class="ruled-row">
           <div class="ruled-left">
             <span class="kicker kicker-light">03.4</span>
             <h3 class="serif-title serif-light" data-i18n="eyebrow_sensitivity">Recognition sensitivity</h3>
@@ -576,16 +590,33 @@
 
             <div class="sensitivity-group sensitivity-group-pet">
               <label class="label-light" for="ev-pet-threshold" data-i18n="label_pet_sensitivity">Animals (Re-ID)</label>
-              <div class="threshold-row">
-                <input id="ev-pet-threshold" type="range" min="0.25" max="0.70" step="0.01" value="0.45" />
-                <span id="pet-threshold-value" class="score-readout-dark">0.45</span>
+              <div id="pet-sensitivity-controls">
+                <div class="threshold-row">
+                  <input id="ev-pet-threshold" type="range" min="0.25" max="0.70" step="0.01" value="0.45" />
+                  <span id="pet-threshold-value" class="score-readout-dark">0.45</span>
+                </div>
+                <div class="preset-pills">
+                  <button type="button" class="pill-btn-dark" data-pet-threshold="0.38" data-i18n="preset_pet_broad">Broad (0.38)</button>
+                  <button type="button" class="pill-btn-dark" data-pet-threshold="0.45" data-i18n="preset_pet_balanced">Balanced (0.45)</button>
+                  <button type="button" class="pill-btn-dark" data-pet-threshold="0.55" data-i18n="preset_pet_strict">Strict (0.55)</button>
+                </div>
               </div>
-              <div class="preset-pills">
-                <button type="button" class="pill-btn-dark" data-pet-threshold="0.38" data-i18n="preset_pet_broad">Broad (0.38)</button>
-                <button type="button" class="pill-btn-dark" data-pet-threshold="0.45" data-i18n="preset_pet_balanced">Balanced (0.45)</button>
-                <button type="button" class="pill-btn-dark" data-pet-threshold="0.55" data-i18n="preset_pet_strict">Strict (0.55)</button>
+              <div id="pet-sensitivity-callout" class="pet-sensitivity-callout hidden">
+                <p id="pet-sensitivity-callout-text" class="pet-sensitivity-callout-text"></p>
+                <button id="btn-pet-sensitivity-action" class="btn-outline-light btn-sm" type="button"></button>
               </div>
             </div>
+          </div>
+        </div>
+
+        <!-- Ruled Row 5: Quality Filters & AI Discovery (Clustering) -->
+        <div class="ruled-row ruled-row-last">
+          <div class="ruled-left">
+            <span class="kicker kicker-light">03.5</span>
+            <h3 class="serif-title serif-light" data-i18n="eyebrow_quality_discovery">Quality &amp; AI Discovery</h3>
+            <p class="dark-muted" data-i18n="quality_discovery_desc">Filter blurry shots, group photo bursts, and automatically discover recurring unknown faces.</p>
+          </div>
+          <div class="ruled-right">
             <label class="toggle-row-dark cache-auto-clear-toggle" for="ev-filter-blurry">
               <input id="ev-filter-blurry" type="checkbox" />
               <span class="toggle-track" aria-hidden="true"></span>
@@ -602,16 +633,24 @@
                 <span class="hint-dark" data-i18n="toggle_filter_duplicates_desc">Keeps only the sharpest shot when multiple near-identical burst photos match.</span>
               </span>
             </label>
+            <div class="field cluster-mode-field">
+              <label for="ev-cluster-mode" class="label-light" data-i18n="label_cluster_mode">Unknown face discovery (Clustering)</label>
+              <select id="ev-cluster-mode" class="input-dark cluster-mode-select">
+                <option value="cooccurring" data-i18n="cluster_mode_cooccurring">Only people on our photos (friends in group shots)</option>
+                <option value="all" data-i18n="cluster_mode_all">Entire event (all recurring unknown faces)</option>
+                <option value="off" data-i18n="cluster_mode_off">Disabled — hide in Results</option>
+              </select>
+              <span class="hint-dark" data-i18n="hint_cluster_mode">Instantly groups recurring unknown faces from cache so you can add them to People in 1 click.</span>
+            </div>
             <label class="toggle-row-dark cache-auto-clear-toggle" for="setting-auto-clear-cache">
               <input id="setting-auto-clear-cache" type="checkbox" checked />
               <span class="toggle-track" aria-hidden="true"></span>
               <span class="toggle-text">
-                <strong data-i18n="toggle_auto_clear_cache_title">Automatically clear cache when server stops</strong>
+                <strong data-i18n="toggle_auto_clear_cache_title">Automatically clear cache when closing the application</strong>
                 <span class="hint-dark" data-i18n="toggle_auto_clear_cache_desc">Deletes temporary cache files on exit. Exported folders and reference photos are never touched.</span>
               </span>
             </label>
             <div class="cache-actions-row">
-              <button id="btn-force-reindex" class="btn-outline-light hidden" type="button" data-i18n="btn_force_reindex">Re-analyze cached photos</button>
               <button id="btn-clear-cache" class="btn-danger-light" type="button" data-i18n="btn_clear_cache">Clear cache</button>
             </div>
           </div>
@@ -622,9 +661,6 @@
             ← <span data-i18n="btn_back">Back</span>
           </button>
           <div class="wizard-footer-right">
-            <button id="btn-run-rematch" class="btn-ghost-light" type="button" disabled data-i18n="btn_run_rematch" data-i18n-title="title_rematch">
-              Recalculate (cache)
-            </button>
             <button id="btn-run-full" class="btn-wipe btn-wipe-red" type="button">
               <span class="btn-label">
                 <span data-i18n="btn_run_full">Start search</span>
@@ -656,8 +692,11 @@
             <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%"></div>
           </div>
           <div class="progress-foot">
-            <span id="progress-message" class="meta-subtle" data-i18n="progress_init">Preparing…</span>
-            <button id="btn-cancel-job" class="btn-danger-light" type="button" data-i18n="btn_cancel">Cancel</button>
+            <span id="progress-message" class="meta-subtle progress-msg-text" data-i18n="progress_init">Preparing…</span>
+            <div class="progress-foot-right">
+              <span id="progress-eta" class="progress-eta hidden" aria-live="off"></span>
+              <button id="btn-cancel-job" class="btn-danger-light" type="button" data-i18n="btn_cancel">Cancel</button>
+            </div>
           </div>
         </div>
 
@@ -743,6 +782,7 @@
                 <label for="results-sort" class="results-control-label" data-i18n="label_results_sort">Sort</label>
                 <select id="results-sort" class="input-light results-select">
                   <option value="score_desc" data-i18n="sort_score_desc">Best confidence</option>
+                  <option value="sharpness_desc" data-i18n="sort_sharpness_desc">Sharpest faces first</option>
                   <option value="date_asc" data-i18n="sort_date_asc">Time (oldest first)</option>
                   <option value="date_desc" data-i18n="sort_date_desc">Time (newest first)</option>
                   <option value="people_desc" data-i18n="sort_people_desc">Most people in photo</option>
@@ -752,11 +792,38 @@
             </div>
           </div>
           <div id="results-meta" class="results-meta"></div>
+          <div id="results-photos-progress" class="results-photos-progress hidden" aria-live="off">
+            <span id="results-photos-progress-label" class="results-photos-progress-label"></span>
+            <span class="clusters-progress-track">
+              <span id="results-photos-progress-fill" class="clusters-progress-fill" style="width: 0%"></span>
+            </span>
+          </div>
           <div id="results-grid" class="mixtape-grid"></div>
           <div id="results-empty" class="empty-editorial hidden">
             <p class="serif-title" data-i18n="results_empty_title">No matches for this filter</p>
             <p class="body-muted" data-i18n="results_empty_desc">Try lowering the threshold in Step 03 and click "Recalculate (cache)".</p>
           </div>
+          <details id="results-clusters-section" class="clusters-accordion hidden" open>
+            <summary class="clusters-accordion-summary">
+              <span class="clusters-summary-left">
+                <span class="clusters-summary-title" data-i18n="clusters_drawer_title">Unknown faces discovered</span>
+                <span id="results-clusters-count" class="clusters-count-pill"></span>
+              </span>
+              <span id="results-clusters-progress" class="clusters-progress-inline hidden" aria-live="off">
+                <span class="clusters-progress-track">
+                  <span id="results-clusters-progress-fill" class="clusters-progress-fill" style="width: 0%"></span>
+                </span>
+                <span id="results-clusters-eta" class="clusters-progress-eta"></span>
+              </span>
+              <svg class="clusters-chevron" width="14" height="14" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M2.5 4.5L6 8L9.5 4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </summary>
+            <div class="clusters-accordion-body">
+              <p id="results-clusters-desc" class="body-muted clusters-desc"></p>
+              <div id="results-clusters-grid" class="clusters-grid"></div>
+            </div>
+          </details>
         </div>
 
         <div id="results-not-run" class="empty-editorial">
@@ -798,13 +865,25 @@
           <span id="lightbox-counter" class="lightbox-counter"></span>
           <button id="lightbox-zoom-face" class="btn-outline-light lightbox-action-btn" type="button" data-i18n="btn_zoom_face" data-i18n-title="title_shortcut_zoom">Zoom face</button>
           <button id="lightbox-toggle-box" class="btn-outline-light lightbox-action-btn" type="button" data-i18n="btn_hide_face_box" data-i18n-title="title_shortcut_box">Hide face</button>
+          <button id="lightbox-info-btn" class="btn-outline-light lightbox-action-btn" type="button">
+            <span data-i18n="btn_lightbox_info">Info</span>
+            <kbd class="kbd-hint">I</kbd>
+          </button>
           <button id="lightbox-add-db" class="btn-outline-light lightbox-action-btn hidden" type="button" data-i18n="btn_lightbox_add_db">Add to references</button>
           <button id="lightbox-remove" class="btn-danger-light lightbox-action-btn" type="button" data-i18n="btn_remove_match" data-i18n-title="title_shortcut_delete">Remove from folder</button>
-          <button id="lightbox-close" class="btn-outline-light" type="button" data-i18n="btn_close_lightbox">Close (Esc)</button>
+          <button id="lightbox-close" class="btn-outline-light lightbox-action-btn" type="button">
+            <span data-i18n="btn_close_short">Close</span>
+            <kbd id="lightbox-close-kbd" class="kbd-hint">F</kbd>
+          </button>
         </div>
       </div>
+      <div class="lightbox-body-row">
       <div id="lightbox-stage" class="lightbox-stage">
         <button id="lightbox-prev" class="lightbox-nav lightbox-prev" type="button" aria-label="Previous">←</button>
+        <div id="lightbox-loading" class="lightbox-loading hidden" aria-hidden="true">
+          <span class="lightbox-spinner"></span>
+        </div>
+        <div id="lightbox-error" class="lightbox-error hidden" data-i18n="lightbox_img_load_error">Unable to load this photo.</div>
         <div id="lightbox-media-frame" class="lightbox-media-frame">
           <img id="lightbox-img" alt="Preview" />
           <div id="lightbox-face-overlay" class="lightbox-face-overlay hidden">
@@ -815,6 +894,16 @@
           <div id="lightbox-face-boxes" class="face-picker-boxes hidden"></div>
         </div>
         <button id="lightbox-next" class="lightbox-nav lightbox-next" type="button" aria-label="Next">→</button>
+      </div>
+      <aside id="lightbox-info-panel" class="lightbox-info-panel hidden" aria-label="Photo details">
+        <div class="lightbox-info-head">
+          <h4 data-i18n="info_panel_title">Photo details</h4>
+        </div>
+        <div id="lightbox-info-body" class="lightbox-info-body"></div>
+        <div id="lightbox-info-map-wrap" class="lightbox-info-map-wrap hidden">
+          <div id="lightbox-info-map" class="lightbox-info-map"></div>
+        </div>
+      </aside>
       </div>
       <div id="lightbox-person-footer" class="face-picker-footer hidden">
         <div class="face-picker-strip" id="face-picker-strip"></div>
@@ -859,7 +948,7 @@
         </div>
         <div class="lightbox-bar-right">
           <span id="settings-models-total" class="settings-total-pill"></span>
-          <button id="settings-modal-close" class="btn-outline-light" type="button" data-i18n="btn_close_lightbox">Close (Esc)</button>
+          <button id="settings-modal-close" class="btn-outline-light" type="button" data-i18n="btn_close_short">Close</button>
         </div>
       </div>
 
@@ -931,13 +1020,88 @@
     </div>
   </div>
 
-  <!-- Toast -->
-  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <!-- Burst Best-Shot Picker Modal -->
+  <div id="burst-picker-modal" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="burst-modal-title">
+    <div class="lightbox-backdrop" id="burst-modal-backdrop"></div>
+    <div class="settings-modal-content burst-modal-content">
+      <div class="lightbox-bar settings-modal-header">
+        <div>
+          <span class="kicker kicker-light" data-i18n="burst_modal_kicker">Burst comparison · Best Shot</span>
+          <h3 class="face-picker-title" id="burst-modal-title" data-i18n="burst_modal_title">Choose shots to keep</h3>
+        </div>
+        <div class="lightbox-bar-right">
+          <button id="burst-modal-close" class="btn-outline-light" type="button" data-i18n="btn_close_short">Close</button>
+        </div>
+      </div>
+      <div class="settings-modal-body">
+        <p class="dark-muted settings-lead" data-i18n="burst_modal_desc">Uncheck burst duplicates: unchecked photos will be automatically removed from your output folder (the source cache is never touched).</p>
+        <div id="burst-modal-grid" class="burst-grid"></div>
+        <div class="burst-modal-actions">
+          <button id="btn-burst-apply" class="btn-wipe btn-wipe-red btn-sm" type="button">
+            <span class="btn-label" data-i18n="btn_apply_burst">Keep selected</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Built-in User Guide & Pro Tips Modal -->
+  <div id="guide-modal" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="guide-modal-title">
+    <div class="lightbox-backdrop" id="guide-modal-backdrop"></div>
+    <div class="settings-modal-content guide-modal-content">
+      <div class="lightbox-bar settings-modal-header">
+        <div>
+          <span class="kicker kicker-light" data-i18n="guide_modal_kicker">Built-in Handbook</span>
+          <h3 class="face-picker-title" id="guide-modal-title" data-i18n="guide_modal_title">User Guide &amp; Pro Tips</h3>
+        </div>
+        <div class="lightbox-bar-right">
+          <button id="guide-modal-close" class="btn-outline-light" type="button" data-i18n="btn_close_short">Close</button>
+        </div>
+      </div>
+      <div class="settings-modal-body">
+        <div class="settings-section">
+          <h4 class="settings-section-title" data-i18n="guide_sec_how_title">How Focal works</h4>
+          <ol class="guide-steps-list">
+            <li><span class="guide-step-num">1</span><span data-i18n="guide_step_1"></span></li>
+            <li><span class="guide-step-num">2</span><span data-i18n="guide_step_2"></span></li>
+            <li><span class="guide-step-num">3</span><span data-i18n="guide_step_3"></span></li>
+            <li><span class="guide-step-num">4</span><span data-i18n="guide_step_4"></span></li>
+          </ol>
+        </div>
+        <div class="settings-section">
+          <h4 class="settings-section-title" data-i18n="guide_sec_tips_title">Pro Tips</h4>
+          <ul class="guide-tip-list">
+            <li data-i18n="guide_tip_refs"></li>
+            <li data-i18n="guide_tip_group"></li>
+            <li data-i18n="guide_tip_burst_clock"></li>
+          </ul>
+        </div>
+        <div class="settings-section">
+          <h4 class="settings-section-title" data-i18n="guide_sec_shortcuts_title">Keyboard shortcuts</h4>
+          <div class="guide-shortcuts-grid">
+            <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">←</kbd><kbd class="kbd-hint">→</kbd></span><span data-i18n="shortcut_nav_label"></span></div>
+            <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">Z</kbd></span><span data-i18n="shortcut_zoom_label"></span></div>
+            <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">B</kbd></span><span data-i18n="shortcut_box_label"></span></div>
+            <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">I</kbd></span><span data-i18n="shortcut_info_label"></span></div>
+            <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">R</kbd><kbd class="kbd-hint">0</kbd></span><span data-i18n="shortcut_reset_label"></span></div>
+            <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">Del</kbd></span><span data-i18n="shortcut_remove_label"></span></div>
+            <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">F</kbd></span><span data-i18n="shortcut_close_label"></span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite">
+    <div id="toast" class="toast hidden" role="status"></div>
+  </div>
 
   <script src="/static/js/i18n.js"></script>
   <script src="/static/js/api.js"></script>
   <script src="/static/js/components.js"></script>
   <script src="/static/js/nebula.js"></script>
+  <script src="/static/js/map_widget.js"></script>
   <script src="/static/js/app/state.js"></script>
   <script src="/static/js/app/dialog_ui.js"></script>
   <script src="/static/js/app/events_ui.js"></script>

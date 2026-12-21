@@ -57,7 +57,7 @@ jobs:
             runtime_flag: "--cpu-only"
           - label: Windows x64 (DirectML GPU)
             platform: windows-latest
-            args: ""
+            args: "--bundles nsis"
             runtime_flag: "--directml"
           - label: Linux x64
             platform: ubuntu-22.04

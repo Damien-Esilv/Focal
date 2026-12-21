@@ -584,6 +584,31 @@
   color: var(--color-aqua);
 }
 
+.pet-model-gate-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.75rem 0.9rem;
+  margin-bottom: 0.65rem;
+  border-radius: var(--radius-md);
+  background: var(--surface-light-subtle);
+  border: 1px solid var(--border-light-strong);
+}
+
+.pet-model-gate-banner.is-downloading {
+  border-color: var(--color-navy-deep);
+}
+
+.pet-model-gate-text {
+  margin: 0;
+  font-size: 0.83rem;
+  line-height: 1.45;
+  color: var(--color-navy);
+  flex: 1 1 200px;
+}
+
 .btn-xs {
   padding: 0.22rem 0.55rem;
   font-size: 0.74rem;

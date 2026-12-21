@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Focal"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.5.0"
 GITHUB_REPO = "Damien-Esilv/Focal"
 DEFAULT_PORT = 8765
 DEFAULT_THRESHOLD = 0.42
@@ -15,7 +15,9 @@ DEFAULT_PET_THRESHOLD = 0.50
 DEFAULT_MODEL_NAME = "buffalo_l"
 DEFAULT_PET_REID_VARIANT = "base"
 
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".avif"}
+RAW_EXTS = {".cr2", ".cr3", ".nef", ".arw", ".dng", ".orf", ".raf", ".rw2"}
+ALL_MEDIA_EXTS = IMAGE_EXTS | RAW_EXTS
 
 _IS_FROZEN = bool(getattr(sys, "frozen", False))
 PROJECT_ROOT = (

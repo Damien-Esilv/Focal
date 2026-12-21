@@ -23,6 +23,53 @@ from core.hardware import (
 )
 
 
+from core.media_loader import load_image_bgr as _ml_load_image_bgr
+
+
+def _compute_face_frontality(kps: Any, bbox: list[float]) -> float:
+    """Estimate geometric face frontality (0..1) from InsightFace 5-point landmarks (eyes, nose, mouth)."""
+    if kps is None:
+        return 0.0
+    try:
+        pts = np.asarray(kps, dtype=np.float32)
+        if pts.shape != (5, 2):
+            return 0.0
+        lx, ly = float(pts[0, 0]), float(pts[0, 1])
+        rx, ry = float(pts[1, 0]), float(pts[1, 1])
+        nx = float(pts[2, 0])
+        eye_span = max(abs(rx - lx), 1e-4)
+        nose_between = min(lx, rx) <= nx <= max(lx, rx)
+        d_left = abs(nx - lx)
+        d_right = abs(rx - nx)
+        yaw_sym = (min(d_left, d_right) / max(d_left, d_right, 1e-4)) if nose_between else 0.15
+        bw = max(float(bbox[2]) - float(bbox[0]), 1e-4)
+        eye_ratio = min(1.0, (eye_span / bw) / 0.36)
+        roll = abs(ry - ly) / eye_span
+        roll_score = max(0.0, 1.0 - roll * 0.8)
+        return round(float(max(0.0, min(1.0, yaw_sym * 0.55 + eye_ratio * 0.30 + roll_score * 0.15))), 4)
+    except Exception:
+        return 0.0
+
+
+def _compute_face_sharpness(bgr: np.ndarray, bbox: list[float]) -> float:
+    """Compute Laplacian variance strictly on the detected face crop (normalized to 112x112) so bokeh is not penalized."""
+    try:
+        h, w = bgr.shape[:2]
+        x1 = max(0, min(w - 1, int(round(bbox[0]))))
+        y1 = max(0, min(h - 1, int(round(bbox[1]))))
+        x2 = max(x1 + 1, min(w, int(round(bbox[2]))))
+        y2 = max(y1 + 1, min(h, int(round(bbox[3]))))
+        crop = bgr[y1:y2, x1:x2]
+        if crop.size == 0:
+            return 0.0
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        if gray.shape[0] != 112 or gray.shape[1] != 112:
+            gray = cv2.resize(gray, (112, 112), interpolation=cv2.INTER_AREA)
+        return round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 2)
+    except Exception:
+        return 0.0
+
+
 class FaceEngine:
     """Lazy-loaded InsightFace (buffalo_l: SCRFD + ArcFace) with hardware auto-detection."""
 
@@ -263,24 +310,8 @@ class FaceEngine:
 
     @staticmethod
     def load_image_bgr(path: Path) -> np.ndarray | None:
-        """Load image at full original resolution with EXIF orientation correction -> BGR numpy array."""
-        try:
-            raw = np.fromfile(str(path), dtype=np.uint8)
-            if raw.size > 0:
-                bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
-                if bgr is not None and bgr.size > 0:
-                    return bgr
-        except Exception:
-            pass
-
-        try:
-            with Image.open(path) as img:
-                img = ImageOps.exif_transpose(img)
-                rgb = img.convert("RGB")
-                arr = np.asarray(rgb, dtype=np.uint8)
-                return arr[:, :, ::-1].copy()
-        except Exception:
-            return None
+        """Load image at full original resolution (JPG/PNG/WEBP, HEIC/AVIF, RAW preview) -> BGR numpy array."""
+        return _ml_load_image_bgr(path)
 
     def _detect_and_embed(self, app: Any, bgr: np.ndarray) -> list[Any]:
         """Run detection once + recognition (batched on CPU/CUDA, sequential on CoreML/DirectML)."""
@@ -364,6 +395,8 @@ class FaceEngine:
             y2 = max(0.0, min(1.0, bbox[3] / h_f))
             score = float(getattr(f, "det_score", 0.0))
             area = max(0.0, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
+            sharpness = _compute_face_sharpness(bgr, bbox)
+            frontality = _compute_face_frontality(getattr(f, "kps", None), bbox)
             results.append(
                 {
                     "embedding": emb,
@@ -371,6 +404,8 @@ class FaceEngine:
                     "bbox_norm": [round(x1, 5), round(y1, 5), round(x2, 5), round(y2, 5)],
                     "det_score": score,
                     "area": area,
+                    "sharpness": sharpness,
+                    "frontality": frontality,
                 }
             )
         results.sort(key=lambda item: item["area"] * max(item["det_score"], 0.1), reverse=True)
@@ -509,6 +544,10 @@ class FaceEngine:
                 }
                 if "face_bboxes_norm" in data:
                     out["face_bboxes_norm"] = np.asarray(data["face_bboxes_norm"], dtype=np.float32)
+                if "face_sharpness" in data:
+                    out["face_sharpness"] = np.asarray(data["face_sharpness"], dtype=np.float32)
+                if "face_frontality" in data:
+                    out["face_frontality"] = np.asarray(data["face_frontality"], dtype=np.float32)
                 if "pet_embeddings" in data:
                     out["pet_file_indices"] = np.asarray(data["pet_file_indices"], dtype=np.int32)
                     out["pet_embeddings"] = np.asarray(data["pet_embeddings"], dtype=np.float32)
@@ -550,6 +589,10 @@ class FaceEngine:
             if face_bboxes_norm.ndim != 2 or face_bboxes_norm.shape[0] == 0:
                 face_bboxes_norm = np.zeros((0, 4), dtype=np.float32)
             payload["face_bboxes_norm"] = face_bboxes_norm
+        if "face_sharpness" in index_data and index_data["face_sharpness"] is not None:
+            payload["face_sharpness"] = np.asarray(index_data["face_sharpness"], dtype=np.float32)
+        if "face_frontality" in index_data and index_data["face_frontality"] is not None:
+            payload["face_frontality"] = np.asarray(index_data["face_frontality"], dtype=np.float32)
         if "pet_embeddings" in index_data and index_data["pet_embeddings"] is not None:
             pet_embs = np.asarray(index_data["pet_embeddings"], dtype=np.float32)
             if pet_embs.ndim != 2 or pet_embs.shape[0] == 0:
@@ -711,8 +754,9 @@ def match_people(
     face_embeddings: np.ndarray = index_data["face_embeddings"]
     face_bboxes: np.ndarray | None = index_data.get("face_bboxes")
     face_bboxes_norm: np.ndarray | None = index_data.get("face_bboxes_norm")
+    face_sharpness: np.ndarray | None = index_data.get("face_sharpness")
 
-    matches_by_person: dict[str, dict[str, tuple[float, list[float] | None, list[float] | None]]] = {
+    matches_by_person: dict[str, dict[str, tuple[float, list[float] | None, list[float] | None, float | None]]] = {
         pid: {} for pid in people_vectors
     }
     if face_embeddings.shape[0] == 0 or not indexed_files:
@@ -734,7 +778,7 @@ def match_people(
             if allowed_filenames is not None and fname not in allowed_filenames:
                 continue
             score = float(best_per_face[face_idx])
-            prev_score = matches_by_person[pid].get(fname, (-1.0, None, None))[0]
+            prev_score = matches_by_person[pid].get(fname, (-1.0, None, None, None))[0]
             if score > prev_score:
                 bbox_vals: list[float] | None = None
                 if face_bboxes is not None and face_idx < face_bboxes.shape[0]:
@@ -746,7 +790,10 @@ def match_people(
                     raw_bn = [round(float(v), 4) for v in face_bboxes_norm[face_idx][:4]]
                     if raw_bn[2] > raw_bn[0] and raw_bn[3] > raw_bn[1]:
                         bbox_norm_vals = raw_bn
-                matches_by_person[pid][fname] = (score, bbox_vals, bbox_norm_vals)
+                sharp_val: float | None = None
+                if face_sharpness is not None and face_idx < face_sharpness.shape[0]:
+                    sharp_val = round(float(face_sharpness[face_idx]), 2)
+                matches_by_person[pid][fname] = (score, bbox_vals, bbox_norm_vals, sharp_val)
 
     file_to_people: dict[str, list[str]] = {}
     for pid, fdict in matches_by_person.items():
@@ -756,7 +803,7 @@ def match_people(
     output: dict[str, list[dict[str, Any]]] = {}
     for pid, fdict in matches_by_person.items():
         rows = []
-        for fname, (score, bbox_vals, bbox_norm_vals) in sorted(fdict.items(), key=lambda kv: kv[1][0], reverse=True):
+        for fname, (score, bbox_vals, bbox_norm_vals, sharp_val) in sorted(fdict.items(), key=lambda kv: kv[1][0], reverse=True):
             co_ids = [other for other in file_to_people.get(fname, []) if other != pid]
             row: dict[str, Any] = {
                 "filename": fname,
@@ -767,6 +814,8 @@ def match_people(
                 row["bbox"] = bbox_vals
             if bbox_norm_vals is not None:
                 row["bbox_norm"] = bbox_norm_vals
+            if sharp_val is not None:
+                row["sharpness"] = sharp_val
             rows.append(row)
         output[pid] = rows
     return output

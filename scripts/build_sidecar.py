@@ -55,6 +55,8 @@ def build_sidecar() -> Path:
         *asset_args,
         "--collect-all",
         "onnxruntime",
+        "--collect-all",
+        "pillow_heif",
         "--hidden-import",
         "app",
         "--hidden-import",

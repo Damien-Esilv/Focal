@@ -110,15 +110,47 @@ def _has_linux_intel_accel() -> bool:
     return False
 
 
+def _has_windows_intel_only_gpu() -> bool:
+    """Return True ONLY on Windows x64 machines with an Intel GPU and NO NVIDIA or AMD discrete GPU."""
+    if os.name != "nt":
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join '|'",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        names = (proc.stdout or "").lower()
+        if not names:
+            return False
+        has_intel = "intel" in names
+        has_nvidia = "nvidia" in names
+        has_amd = ("amd" in names) or ("radeon" in names)
+        return has_intel and not has_nvidia and not has_amd
+    except Exception:
+        return False
+
+
 def detect_hardware_targets() -> dict[str, Any]:
     os_name = _norm_os()
-    arch = _norm_arch()
+    arch = _normalize_arch_local = _norm_arch()
+    has_nv = _has_nvidia_gpu() if os_name in ("Windows", "Linux") else False
     return {
         "os_name": os_name,
-        "arch": arch,
-        "has_nvidia": _has_nvidia_gpu() if os_name in ("Windows", "Linux") else False,
+        "arch": _normalize_arch_local,
+        "has_nvidia": has_nv,
         "has_rocm": _has_linux_rocm() if os_name == "Linux" else False,
-        "has_intel": _has_linux_intel_accel() if (os_name == "Linux" and arch == "x86_64") else False,
+        "has_intel": (
+            _has_linux_intel_accel()
+            if (os_name == "Linux" and arch == "x86_64")
+            else (_has_windows_intel_only_gpu() if (os_name == "Windows" and arch == "x86_64" and not has_nv) else False)
+        ),
     }
 
 
@@ -178,6 +210,15 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
                     "optional_extra_packages": list(NVIDIA_CUDA12_WHEELS),
                     "provider": "CUDAExecutionProvider",
                     "label": "NVIDIA CUDA",
+                }
+            )
+        if targets.get("has_intel") and not targets.get("has_nvidia") and arch == "x86_64":
+            candidates.append(
+                {
+                    "packages": ["onnxruntime-openvino>=1.19.0"],
+                    "optional_extra_packages": ["openvino"],
+                    "provider": "OpenVINOExecutionProvider",
+                    "label": "Intel OpenVINO (Windows Intel CPU/iGPU)",
                 }
             )
         candidates.append(

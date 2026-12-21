@@ -45,6 +45,58 @@
     }
   }
 
+  let creatingPerson = false;
+
+  function syncNewPetModelGate() {
+    const banner = $("new-pet-model-banner");
+    const textEl = $("new-pet-model-banner-text");
+    const openBtn = $("btn-new-pet-open-models");
+    const addBtn = $("btn-create-person");
+    if (!addBtn) return;
+
+    if (state.newPersonKind !== "pet") {
+      if (banner) banner.classList.add("hidden");
+      addBtn.disabled = creatingPerson;
+      return;
+    }
+
+    const models = (state.modelsStatus && Array.isArray(state.modelsStatus.models)) ? state.modelsStatus.models : [];
+    const hasDetector = models.some((m) => m.category === "pet_detection" && m.installed);
+    const hasReid = models.some((m) => m.category === "pet_reid" && m.installed);
+    const petModelsReady = hasDetector && hasReid;
+    const activeDl = state.activeModelDlTask;
+    const activeDlPet = Boolean(
+      activeDl &&
+      activeDl.status === "running" &&
+      Array.isArray(activeDl.items) &&
+      activeDl.items.some((it) => String(it.id || "").startsWith("pet_"))
+    );
+    const petModelsDownloading = activeDlPet || models.some(
+      (m) => (m.category === "pet_detection" || m.category === "pet_reid") && m.downloading
+    );
+
+    if (petModelsReady) {
+      if (banner) banner.classList.add("hidden");
+      addBtn.disabled = creatingPerson;
+    } else if (petModelsDownloading) {
+      if (banner) {
+        banner.classList.remove("hidden");
+        banner.classList.add("is-downloading");
+      }
+      if (textEl) textEl.textContent = t("pet_gate_downloading_ready");
+      if (openBtn) openBtn.classList.remove("hidden");
+      addBtn.disabled = creatingPerson;
+    } else {
+      if (banner) {
+        banner.classList.remove("hidden");
+        banner.classList.remove("is-downloading");
+      }
+      if (textEl) textEl.textContent = t("pet_gate_missing_model");
+      if (openBtn) openBtn.classList.remove("hidden");
+      addBtn.disabled = true;
+    }
+  }
+
   function setNewPersonKind(kind) {
     state.newPersonKind = kind === "pet" ? "pet" : "person";
     document.querySelectorAll("#new-person-kind-group .kind-btn").forEach((b) => {
@@ -57,6 +109,7 @@
       }
       renderNewPetOwners();
     }
+    syncNewPetModelGate();
     requestAnimationFrame(updateAllSliders);
   }
 
@@ -205,18 +258,29 @@
       const personName = (personObj && personObj.name) || "";
       let showedWarning = false;
 
-      if (res.models_pending) {
+      const decodeErrors = Array.isArray(res.decode_errors) ? res.decode_errors : [];
+      if (decodeErrors.length) {
+        const firstErr = decodeErrors[0];
+        const errMsg =
+          firstErr.code === "heif_unavailable"
+            ? t("toast_heif_unavailable", { name: firstErr.filename || "" })
+            : t("toast_media_decode_failed", { name: firstErr.filename || "", detail: firstErr.detail || firstErr.code });
+        showToast(errMsg, true, { dismissible: true });
+        showedWarning = true;
+      } else if (res.models_pending) {
         showToast(t("toast_refs_pending_model", { added: added.length }));
       } else if (needsConfirmAdded > 0) {
         showToast(
           t("toast_refs_need_face_pick", { name: personName, count: needsConfirmAdded }),
-          true
+          true,
+          { dismissible: true }
         );
         showedWarning = true;
       } else if (validAdded === 0 && noFaceAdded > 0) {
         showToast(
           t("toast_refs_no_face_detected", { name: personName, count: noFaceAdded }),
-          true
+          true,
+          { dismissible: true }
         );
         showedWarning = true;
       } else {
@@ -247,7 +311,6 @@
         : state.people.map((p) => p.id)
     );
 
-    $("tab-people-count").textContent = String(state.people.length);
     FA.updateRunSummary();
     renderNewPetOwners();
 
@@ -283,9 +346,25 @@
           },
           onDeletePerson: async (pid) => {
             if (!(await FA.confirmDialog(t("confirm_del_person")))) return;
-            await api(`/api/people/${pid}`, { method: "DELETE" });
+            const target = state.people.find((p) => p.id === pid);
+            const res = await api(`/api/people/${pid}`, { method: "DELETE" });
+            const deletedName = (target && target.name) || (res && res.name) || "";
             await FA.refreshAll();
-            showToast(t("toast_person_deleted"));
+            showToast(t("toast_person_deleted_named", { name: deletedName }), false, {
+              stack: true,
+              duration: 5000,
+              dismissible: true,
+              actionLabel: t("btn_undo"),
+              onAction: async () => {
+                try {
+                  await api(`/api/people/${pid}/restore`, { method: "POST" });
+                  await FA.refreshAll();
+                  showToast(t("toast_person_restored", { name: deletedName }));
+                } catch (err) {
+                  showToast(err.message, true);
+                }
+              },
+            });
           },
           onInspectPhoto: (prs, fname) => openFacePicker(prs, fname),
           onUpdatePetSettings: async (pid, patch) => {
@@ -304,6 +383,7 @@
         })
       );
     }
+    if (FA.renderPetSensitivityState) FA.renderPetSensitivityState();
   }
 
   function getActiveLightboxBbox() {
@@ -323,21 +403,126 @@
     return m && Array.isArray(m.bbox_norm) && m.bbox_norm.length === 4 ? m.bbox_norm : null;
   }
 
+  function setBtnLabelWithKbd(btn, labelText, kbdText) {
+    btn.innerHTML = "";
+    const span = document.createElement("span");
+    span.textContent = labelText;
+    const kbd = document.createElement("kbd");
+    kbd.className = "kbd-hint";
+    kbd.textContent = kbdText;
+    btn.append(span, kbd);
+  }
+
   function syncLightboxActionButtons() {
     const bbox = getActiveLightboxBbox();
     const hasBbox = Boolean(bbox);
     const zoomBtn = $("lightbox-zoom-face");
     zoomBtn.classList.toggle("hidden", !hasBbox);
-    zoomBtn.textContent = state.zoomLightboxFace ? t("btn_unzoom_face") : t("btn_zoom_face");
+    setBtnLabelWithKbd(zoomBtn, state.zoomLightboxFace ? t("btn_unzoom_face") : t("btn_zoom_face"), "Z");
+    zoomBtn.title = t("shortcut_zoom_hint");
     zoomBtn.classList.toggle("is-active", state.zoomLightboxFace);
 
     const boxBtn = $("lightbox-toggle-box");
-    const hasBoxes = state.lightboxMode === "results"
-      ? hasBbox
-      : Boolean(state.facePicker && (state.facePicker.photo.faces || []).length > 0);
+    const hasBoxes =
+      state.lightboxMode === "results" || state.lightboxMode === "cluster"
+        ? hasBbox
+        : Boolean(state.facePicker && (state.facePicker.photo.faces || []).length > 0);
     boxBtn.classList.toggle("hidden", !hasBoxes);
-    boxBtn.textContent = state.showLightboxFaceBox ? t("btn_hide_face_box") : t("btn_show_face_box");
+    setBtnLabelWithKbd(boxBtn, state.showLightboxFaceBox ? t("btn_hide_face_box") : t("btn_show_face_box"), "B");
+    boxBtn.title = t("shortcut_box_hint");
     boxBtn.classList.toggle("is-active", state.showLightboxFaceBox);
+    $("lightbox-remove").title = t("shortcut_remove_hint");
+    $("lightbox-prev").title = t("shortcut_prev_hint");
+    $("lightbox-next").title = t("shortcut_next_hint");
+    const infoBtn = $("lightbox-info-btn");
+    if (infoBtn) {
+      const canShowInfo = state.lightboxMode === "results" || state.lightboxMode === "cluster";
+      infoBtn.classList.toggle("hidden", !canShowInfo);
+      infoBtn.classList.toggle("is-active", canShowInfo && state.lightboxInfoOpen);
+    }
+  }
+
+  let lightboxMap = null;
+  let infoFetchSeq = 0;
+
+  async function refreshLightboxInfoPanel() {
+    const panel = $("lightbox-info-panel");
+    const body = $("lightbox-info-body");
+    const mapWrap = $("lightbox-info-map-wrap");
+    const mapEl = $("lightbox-info-map");
+    if (!panel || !body) return;
+
+    const canShow = (state.lightboxMode === "results" || state.lightboxMode === "cluster") && state.lightboxInfoOpen;
+    panel.classList.toggle("hidden", !canShow);
+    syncLightboxActionButtons();
+    requestAnimationFrame(() => positionLightboxMediaAndOverlay());
+    if (!canShow) return;
+
+    const m = state.lightboxMatches[state.lightboxIndex];
+    const evId = state.lightboxEventId;
+    if (!m || !evId) return;
+
+    const seq = ++infoFetchSeq;
+    try {
+      const info = await api(`/api/events/${evId}/photo-info/${encodeURIComponent(m.filename)}`);
+      if (seq !== infoFetchSeq || !state.lightboxInfoOpen) return;
+      const rows = [];
+      const addRow = (lblKey, valText) => {
+        if (!valText) return;
+        rows.push(
+          `<div class="lb-info-row"><span class="lb-info-label">${t(lblKey)}</span><span class="lb-info-val">${valText}</span></div>`
+        );
+      };
+      addRow("info_label_file", info.filename);
+      if (info.exif_datetime) addRow("info_label_date", info.exif_datetime);
+      if (info.camera_model) addRow("info_label_camera", info.camera_model);
+      if (info.width && info.height) {
+        addRow("info_label_dims", `${info.width} × ${info.height} px · ${info.size_mb} MB`);
+      }
+      if (info.matched_people && info.matched_people.length) {
+        const chips = info.matched_people
+          .map((p) => `<span class="lb-info-chip">${p.person_name}</span>`)
+          .join("");
+        rows.push(`<div class="lb-info-row"><span class="lb-info-label">${t("info_label_people")}</span><div class="lb-info-chips">${chips}</div></div>`);
+      }
+      if (info.applied_tags && info.applied_tags.length) {
+        const chips = info.applied_tags
+          .map((tg) => `<span class="lb-info-chip">${tg}</span>`)
+          .join("");
+        rows.push(`<div class="lb-info-row"><span class="lb-info-label">${t("info_label_tags")}</span><div class="lb-info-chips">${chips}</div></div>`);
+      }
+      if (info.gps && info.gps.lat != null && info.gps.lon != null) {
+        const locTxt = info.gps.label
+          ? `${info.gps.label} (${Number(info.gps.lat).toFixed(5)}, ${Number(info.gps.lon).toFixed(5)})`
+          : `${Number(info.gps.lat).toFixed(5)}, ${Number(info.gps.lon).toFixed(5)}`;
+        addRow("info_label_location", locTxt);
+        mapWrap.classList.remove("hidden");
+        if (!lightboxMap && window.FocalMap) {
+          lightboxMap = window.FocalMap.createMap(mapEl, {
+            lat: info.gps.lat,
+            lon: info.gps.lon,
+            zoom: 14,
+            interactivePin: false,
+          });
+        } else if (lightboxMap) {
+          lightboxMap.setView(info.gps.lat, info.gps.lon, 14);
+        }
+      } else {
+        addRow("info_label_location", t("info_no_gps"));
+        mapWrap.classList.add("hidden");
+      }
+      body.innerHTML = rows.join("");
+      if (lightboxMap) requestAnimationFrame(() => lightboxMap.resize());
+    } catch {
+      body.innerHTML = `<div class="lb-info-row"><span class="lb-info-val">${m.filename}</span></div>`;
+      mapWrap.classList.add("hidden");
+    }
+  }
+
+  function toggleLightboxInfo() {
+    if (state.lightboxMode !== "results" && state.lightboxMode !== "cluster") return;
+    state.lightboxInfoOpen = !state.lightboxInfoOpen;
+    refreshLightboxInfoPanel();
   }
 
   function positionLightboxMediaAndOverlay() {
@@ -397,7 +582,7 @@
       return;
     }
 
-    if (state.lightboxMode !== "results" || !bbox || !state.showLightboxFaceBox) {
+    if ((state.lightboxMode !== "results" && state.lightboxMode !== "cluster") || !bbox || !state.showLightboxFaceBox) {
       overlay.classList.add("hidden");
       return;
     }
@@ -531,12 +716,40 @@
       });
 
       syncLightboxActionButtons();
+      if (FA.setClusterThumbQueuePaused) FA.setClusterThumbQueuePaused(true);
+      const seq = ++lightboxLoadSeq;
       const img = $("lightbox-img");
-      img.onload = () => positionLightboxMediaAndOverlay();
-      img.src = `/api/people/${updatedPerson.id}/photos/${encodeURIComponent(filename)}?full=true`;
+      const frame = $("lightbox-media-frame");
+      const loadingEl = $("lightbox-loading");
+      const errorEl = $("lightbox-error");
+      const refUrl = `/api/people/${updatedPerson.id}/photos/${encodeURIComponent(filename)}?full=true`;
+      if (errorEl) errorEl.classList.add("hidden");
+      if (frame) frame.classList.add("is-swapping");
+      if (loadingEl) loadingEl.classList.remove("hidden");
+      img.removeAttribute("src");
       $("lightbox").classList.remove("hidden");
       syncScrollLock();
-      if (img.complete && img.naturalWidth) positionLightboxMediaAndOverlay();
+
+      const loader = new Image();
+      loader.decoding = "async";
+      loader.onload = () => {
+        if (seq !== lightboxLoadSeq) return;
+        img.onload = () => {
+          if (seq !== lightboxLoadSeq) return;
+          positionLightboxMediaAndOverlay();
+        };
+        img.src = refUrl;
+        if (frame) frame.classList.remove("is-swapping");
+        if (loadingEl) loadingEl.classList.add("hidden");
+        if (img.complete && img.naturalWidth) positionLightboxMediaAndOverlay();
+      };
+      loader.onerror = () => {
+        if (seq !== lightboxLoadSeq) return;
+        if (frame) frame.classList.remove("is-swapping");
+        if (loadingEl) loadingEl.classList.add("hidden");
+        if (errorEl) errorEl.classList.remove("hidden");
+      };
+      loader.src = refUrl;
     } catch (err) {
       showToast(err.message, true);
     }
@@ -554,9 +767,9 @@
       const idx = state.people.findIndex((p) => p.id === person.id);
       if (idx !== -1) state.people[idx] = res.person;
       renderPeople();
-      if (faceIdx === null) showToast(t("toast_ref_ignored"));
-      else if (res.auto_resolved > 0) showToast(t("toast_face_confirmed_cascade", { n: res.auto_resolved }));
-      else showToast(t("toast_face_confirmed", { name: person.name }));
+      if (faceIdx === null) showToast(t("toast_ref_ignored"), false, { dismissible: true });
+      else if (res.auto_resolved > 0) showToast(t("toast_face_confirmed_cascade", { n: res.auto_resolved }), false, { dismissible: true });
+      else showToast(t("toast_face_confirmed", { name: person.name }), false, { dismissible: true });
       await openFacePicker(res.person, photo.filename);
     } catch (err) {
       showToast(err.message, true);
@@ -573,9 +786,44 @@
     openFacePicker(state.facePicker.person, photos[nextIdx].filename);
   }
 
+  let lightboxLoadSeq = 0;
+  const preloadedLightboxUrls = new Set();
+
+  function preloadAdjacentLightboxFrames() {
+    const matches = state.lightboxMatches || [];
+    const evId = state.lightboxEventId;
+    if (!evId || matches.length <= 1 || state.lightboxIndex < 0) return;
+    const len = matches.length;
+    const indices = [(state.lightboxIndex + 1) % len, (state.lightboxIndex - 1 + len) % len];
+    for (const idx of indices) {
+      const m = matches[idx];
+      if (!m || !m.filename) continue;
+      const url = `/api/events/${evId}/preview/${encodeURIComponent(m.filename)}?full=true`;
+      if (preloadedLightboxUrls.has(url)) continue;
+      const pre = new Image();
+      pre.decoding = "async";
+      pre.onload = () => preloadedLightboxUrls.add(url);
+      pre.src = url;
+    }
+  }
+
+  function hasLoadedGridThumb(thumbUrl) {
+    const grid = $("results-grid");
+    if (!grid) return false;
+    const imgs = grid.querySelectorAll("img");
+    for (const im of imgs) {
+      if (im.getAttribute("src") === thumbUrl && im.complete && im.naturalWidth > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function openLightboxList(eventId, matches, index, personId = null, personName = "") {
+    if (FA.setClusterThumbQueuePaused) FA.setClusterThumbQueuePaused(true);
     state.lightboxMode = "results";
     state.facePicker = null;
+    state.activeClusterLightbox = null;
     state.lightboxEventId = eventId;
     state.lightboxMatches = matches;
     state.lightboxIndex = index;
@@ -585,7 +833,9 @@
     $("lightbox-kicker").classList.add("hidden");
     $("lightbox-hint").classList.add("hidden");
     $("lightbox-person-footer").classList.add("hidden");
-    $("lightbox-add-db").classList.remove("hidden");
+    const addDbBtn = $("lightbox-add-db");
+    addDbBtn.textContent = t("btn_lightbox_add_db");
+    addDbBtn.classList.remove("hidden");
     $("lightbox-face-boxes").classList.add("hidden");
     $("lightbox-face-boxes").innerHTML = "";
 
@@ -593,33 +843,130 @@
     removeBtn.textContent = t("btn_remove_match");
     removeBtn.classList.toggle("hidden", !personId);
 
-    renderLightboxFrame();
     $("lightbox").classList.remove("hidden");
     syncScrollLock();
-    positionLightboxMediaAndOverlay();
+    renderLightboxFrame();
+  }
+
+  function openClusterLightbox(eventId, cluster, mode, onPromote) {
+    const faces = (cluster && Array.isArray(cluster.faces)) ? cluster.faces : [];
+    if (!faces.length) return;
+    if (FA.setClusterThumbQueuePaused) FA.setClusterThumbQueuePaused(true);
+    state.lightboxMode = "cluster";
+    state.showLightboxFaceBox = true;
+    state.facePicker = null;
+    state.activeClusterLightbox = { eventId, cluster, mode, onPromote };
+    state.lightboxEventId = eventId;
+    state.lightboxMatches = faces.map((f) => ({
+      filename: f.filename,
+      bbox_norm: f.bbox_norm,
+      score: f.det_score || 0,
+      sharpness: f.sharpness || 0,
+    }));
+    state.lightboxIndex = 0;
+    state.lightboxPersonId = "__cluster__";
+    state.lightboxPersonName = "";
+
+    const kickerEl = $("lightbox-kicker");
+    kickerEl.textContent = t("cluster_lightbox_kicker", { count: faces.length });
+    kickerEl.classList.remove("hidden");
+    $("lightbox-hint").classList.add("hidden");
+    $("lightbox-person-footer").classList.add("hidden");
+    $("lightbox-face-boxes").classList.add("hidden");
+    $("lightbox-face-boxes").innerHTML = "";
+    $("lightbox-remove").classList.add("hidden");
+
+    const addDbBtn = $("lightbox-add-db");
+    addDbBtn.textContent = t("btn_add_cluster_person");
+    addDbBtn.classList.remove("hidden");
+
+    $("lightbox").classList.remove("hidden");
+    syncScrollLock();
+    renderLightboxFrame();
   }
 
   function renderLightboxFrame() {
     const matches = state.lightboxMatches;
     if (!matches.length || state.lightboxIndex < 0) return;
+    const seq = ++lightboxLoadSeq;
     state.lightboxPanX = 0;
     state.lightboxPanY = 0;
     const m = matches[state.lightboxIndex];
-    const fullUrl = `/api/events/${state.lightboxEventId}/preview/${encodeURIComponent(m.filename)}?full=true`;
+    const thumbUrl = `/api/events/${state.lightboxEventId}/preview/${encodeURIComponent(m.filename)}`;
+    const fullUrl = `${thumbUrl}?full=true`;
     const img = $("lightbox-img");
+    const frame = $("lightbox-media-frame");
+    const loadingEl = $("lightbox-loading");
+    const errorEl = $("lightbox-error");
+
     $("lightbox-face-overlay").classList.add("hidden");
-    img.onload = () => positionLightboxMediaAndOverlay();
-    img.src = fullUrl;
-    $("lightbox-caption").textContent = t("lightbox_caption", {
-      filename: m.filename,
-      score: (m.score * 100).toFixed(0),
-    });
+    if (errorEl) errorEl.classList.add("hidden");
+    $("lightbox-caption").textContent =
+      state.lightboxMode === "cluster"
+        ? `${t("cluster_lightbox_title")} · ${m.filename}`
+        : t("lightbox_caption", {
+            filename: m.filename,
+            score: (m.score * 100).toFixed(0),
+          });
     $("lightbox-counter").textContent = `${state.lightboxIndex + 1} / ${matches.length}`;
     syncLightboxActionButtons();
     const showArrows = matches.length > 1;
     $("lightbox-prev").classList.toggle("hidden", !showArrows);
     $("lightbox-next").classList.toggle("hidden", !showArrows);
-    if (img.complete && img.naturalWidth) positionLightboxMediaAndOverlay();
+    if (state.lightboxInfoOpen) refreshLightboxInfoPanel();
+
+    const applyLoadedUrl = (url, triggerPreload = true) => {
+      if (seq !== lightboxLoadSeq) return;
+      img.onload = () => {
+        if (seq !== lightboxLoadSeq) return;
+        positionLightboxMediaAndOverlay();
+      };
+      img.src = url;
+      if (frame) frame.classList.remove("is-swapping");
+      if (loadingEl) loadingEl.classList.add("hidden");
+      if (errorEl) errorEl.classList.add("hidden");
+      if (img.complete && img.naturalWidth) positionLightboxMediaAndOverlay();
+      if (triggerPreload) preloadAdjacentLightboxFrames();
+    };
+
+    if (preloadedLightboxUrls.has(fullUrl)) {
+      applyLoadedUrl(fullUrl, true);
+      return;
+    }
+
+    const usedThumbPreview = state.lightboxMode === "results" && hasLoadedGridThumb(thumbUrl);
+    if (usedThumbPreview) {
+      applyLoadedUrl(thumbUrl, false);
+    } else {
+      if (frame) frame.classList.add("is-swapping");
+      if (loadingEl) loadingEl.classList.remove("hidden");
+      img.removeAttribute("src");
+    }
+
+    const fullLoader = new Image();
+    fullLoader.decoding = "async";
+    fullLoader.onload = () => {
+      preloadedLightboxUrls.add(fullUrl);
+      applyLoadedUrl(fullUrl, true);
+    };
+    fullLoader.onerror = () => {
+      if (seq !== lightboxLoadSeq) return;
+      if (usedThumbPreview) {
+        preloadAdjacentLightboxFrames();
+        return;
+      }
+      const fallback = new Image();
+      fallback.decoding = "async";
+      fallback.onload = () => applyLoadedUrl(thumbUrl, true);
+      fallback.onerror = () => {
+        if (seq !== lightboxLoadSeq) return;
+        if (frame) frame.classList.remove("is-swapping");
+        if (loadingEl) loadingEl.classList.add("hidden");
+        if (errorEl) errorEl.classList.remove("hidden");
+      };
+      fallback.src = thumbUrl;
+    };
+    fullLoader.src = fullUrl;
   }
 
   async function handleLightboxRemove() {
@@ -666,19 +1013,28 @@
   }
 
   function closeLightbox() {
+    lightboxLoadSeq += 1;
     $("lightbox").classList.add("hidden");
-    $("lightbox-img").src = "";
+    $("lightbox-img").removeAttribute("src");
+    const loadingEl = $("lightbox-loading");
+    const errorEl = $("lightbox-error");
+    if (loadingEl) loadingEl.classList.add("hidden");
+    if (errorEl) errorEl.classList.add("hidden");
     const frame = $("lightbox-media-frame");
     frame.style.transform = "";
     frame.style.removeProperty("--lb-inv-scale");
-    frame.classList.remove("is-zoomed", "is-dragging");
+    frame.classList.remove("is-zoomed", "is-dragging", "is-swapping");
     state.lightboxPanX = 0;
     state.lightboxPanY = 0;
     $("lightbox-face-boxes").innerHTML = "";
     $("lightbox-face-boxes").classList.add("hidden");
     $("lightbox-person-footer").classList.add("hidden");
+    state.lightboxInfoOpen = false;
+    if ($("lightbox-info-panel")) $("lightbox-info-panel").classList.add("hidden");
     state.lightboxMode = "results";
     state.facePicker = null;
+    state.activeClusterLightbox = null;
+    if (FA.setClusterThumbQueuePaused) FA.setClusterThumbQueuePaused(false);
     state.lightboxEventId = null;
     state.lightboxMatches = [];
     state.lightboxIndex = -1;
@@ -700,6 +1056,11 @@
     document.querySelectorAll("#new-person-kind-group .kind-btn").forEach((btn) => {
       btn.addEventListener("click", () => setNewPersonKind(btn.dataset.kind));
     });
+    if ($("btn-new-pet-open-models")) {
+      $("btn-new-pet-open-models").addEventListener("click", () => {
+        if (FA.openSettingsModal) FA.openSettingsModal({ scrollTo: "pet" });
+      });
+    }
 
     const fileInput = $("new-person-files");
     const dropzone = $("new-person-dropzone");
@@ -709,14 +1070,32 @@
         fileInput.value = "";
       }
     });
-    dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
-    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    const allowedDropExts = /\.(jpe?g|png|webp|heic|heif|avif)$/i;
+    let dropDragDepth = 0;
+    dropzone.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      dropDragDepth += 1;
+      dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragleave", () => {
+      dropDragDepth = Math.max(0, dropDragDepth - 1);
+      if (dropDragDepth === 0) dropzone.classList.remove("dragover");
+    });
     dropzone.addEventListener("drop", (e) => {
       e.preventDefault();
+      dropDragDepth = 0;
       dropzone.classList.remove("dragover");
-      if (e.dataTransfer && e.dataTransfer.files.length) {
-        appendPendingFiles(Array.from(e.dataTransfer.files));
-      }
+      const rawFiles = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+      if (!rawFiles.length) return;
+      const validFiles = rawFiles.filter((f) => allowedDropExts.test(f.name || "") || (f.type && f.type.startsWith("image/")));
+      const skipped = rawFiles.length - validFiles.length;
+      if (validFiles.length) appendPendingFiles(validFiles);
+      if (skipped > 0) showToast(t("toast_unsupported_files_skipped", { count: skipped }), true);
     });
 
     const gridViewBtn = $("btn-pending-view-grid");
@@ -755,6 +1134,7 @@
         return;
       }
       const btn = $("btn-create-person");
+      creatingPerson = true;
       btn.disabled = true;
       try {
         const person = await api("/api/people", {
@@ -786,7 +1166,8 @@
       } catch (err) {
         showToast(err.message, true);
       } finally {
-        btn.disabled = false;
+        creatingPerson = false;
+        syncNewPetModelGate();
       }
     });
 
@@ -858,6 +1239,9 @@
       syncLightboxActionButtons();
       positionLightboxMediaAndOverlay();
     });
+    if ($("lightbox-info-btn")) {
+      $("lightbox-info-btn").addEventListener("click", toggleLightboxInfo);
+    }
     $("lightbox-remove").addEventListener("click", handleLightboxRemove);
     $("lightbox-close").addEventListener("click", closeLightbox);
     $("lightbox-prev").addEventListener("click", () => stepLightbox(-1));
@@ -868,10 +1252,13 @@
 
   Object.assign(FA, {
     renderNewPetOwners,
+    syncNewPetModelGate,
     updateDropLabel,
     refreshPeopleOnly,
     renderPeople,
     openLightboxList,
+    openClusterLightbox,
+    toggleLightboxInfo,
     handleLightboxRemove,
     stepLightbox,
     closeLightbox,

@@ -108,6 +108,58 @@ def _extract_datetime_from_exif(exif_dict: dict[str, Any]) -> datetime | None:
     return None
 
 
+def extract_camera_model(exif_dict: dict[str, Any]) -> str:
+    """Return a clean human-readable camera model string from EXIF 0th IFD (e.g. 'Canon EOS R6')."""
+    ifd0 = exif_dict.get("0th") or {}
+    raw_make = ifd0.get(piexif.ImageIFD.Make)
+    raw_model = ifd0.get(piexif.ImageIFD.Model)
+    make = (raw_make.decode("utf-8", errors="ignore") if isinstance(raw_make, bytes) else str(raw_make or "")).strip("\x00 \t\r\n")
+    model = (raw_model.decode("utf-8", errors="ignore") if isinstance(raw_model, bytes) else str(raw_model or "")).strip("\x00 \t\r\n")
+    if not model and not make:
+        return ""
+    if model and make and not model.lower().startswith(make.lower()):
+        return f"{make} {model}".strip()
+    return model or make
+
+
+def scan_camera_models(photo_paths: list[Path]) -> list[dict[str, Any]]:
+    """
+    Fast header-only EXIF scan across event photos returning detected camera models,
+    photo counts, and earliest/latest observed EXIF clock times.
+    """
+    stats: dict[str, dict[str, Any]] = {}
+    for p in photo_paths:
+        if p.suffix.lower() not in (".jpg", ".jpeg"):
+            continue
+        try:
+            exif_dict = piexif.load(str(p))
+        except Exception:
+            continue
+        cam = extract_camera_model(exif_dict)
+        if not cam:
+            continue
+        dt = _extract_datetime_from_exif(exif_dict)
+        rec = stats.setdefault(cam, {"model": cam, "count": 0, "first_dt": None, "last_dt": None})
+        rec["count"] += 1
+        if dt is not None:
+            if rec["first_dt"] is None or dt < rec["first_dt"]:
+                rec["first_dt"] = dt
+            if rec["last_dt"] is None or dt > rec["last_dt"]:
+                rec["last_dt"] = dt
+
+    out: list[dict[str, Any]] = []
+    for rec in sorted(stats.values(), key=lambda r: (-r["count"], r["model"].lower())):
+        out.append(
+            {
+                "model": rec["model"],
+                "count": rec["count"],
+                "first_time": rec["first_dt"].strftime("%Y-%m-%d %H:%M") if rec["first_dt"] else None,
+                "last_time": rec["last_dt"].strftime("%Y-%m-%d %H:%M") if rec["last_dt"] else None,
+            }
+        )
+    return out
+
+
 def has_gps_exif(filepath: Path) -> bool:
     if filepath.suffix.lower() not in (".jpg", ".jpeg"):
         return False
@@ -364,13 +416,30 @@ def prepare_metadata_plan(
         exif_dict = {"0th": {}, "Exif": {}, "GPS": {}, "1st": {}, "thumbnail": None}
 
     orig_dt = _extract_datetime_from_exif(exif_dict)
+    camera_model = extract_camera_model(exif_dict)
+    camera_offset_min = 0
+    if date_config and isinstance(date_config.get("camera_offsets"), dict) and camera_model:
+        raw_off = date_config["camera_offsets"].get(camera_model)
+        try:
+            camera_offset_min = int(raw_off) if raw_off is not None else 0
+        except (ValueError, TypeError):
+            camera_offset_min = 0
+
+    shifted_orig_dt = (
+        orig_dt + timedelta(minutes=camera_offset_min)
+        if (orig_dt is not None and camera_offset_min != 0)
+        else orig_dt
+    )
     target_dt, date_status = resolve_photo_datetime(
-        orig_dt,
+        shifted_orig_dt,
         date_config,
         photo_index=photo_index,
         total_photos=total_photos,
         today=today,
     )
+    if camera_offset_min != 0 and shifted_orig_dt is not None and target_dt is None and date_config and date_config.get("enabled"):
+        target_dt = shifted_orig_dt
+        date_status = "date_fixed_time_kept"
 
     gps_status = "skipped"
     want_gps = False

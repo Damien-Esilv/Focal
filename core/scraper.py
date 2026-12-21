@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
@@ -17,7 +18,7 @@ from core.cloud_sources import (
     download_dropbox_zip_images,
     resolve_cloud_source,
 )
-from core.config import IMAGE_EXTS
+from core.config import ALL_MEDIA_EXTS, IMAGE_EXTS
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -191,8 +192,15 @@ def _classify_tier(rank: int) -> str:
     return _TIER_STANDARD
 
 
-def _extract_variants_and_urls(html: str, page_url: str, quality: str = _TIER_BEST) -> tuple[list[str], list[dict[str, Any]]]:
-    soup = BeautifulSoup(html, "html.parser")
+def _extract_variants_and_urls(
+    html: str,
+    page_url: str,
+    quality: str = _TIER_BEST,
+    *,
+    soup: BeautifulSoup | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    if soup is None:
+        soup = BeautifulSoup(html, "html.parser")
     seen: set[str] = set()
     urls: list[str] = []
     # Track per-photo variants when a site offers multiple resolutions
@@ -478,12 +486,18 @@ def _clean_album_title(raw: str) -> str:
     return txt[:90]
 
 
-def extract_subgalleries(html: str, page_url: str) -> list[dict[str, Any]]:
+def extract_subgalleries(
+    html: str,
+    page_url: str,
+    *,
+    soup: BeautifulSoup | None = None,
+) -> list[dict[str, Any]]:
     """
     Detect same-domain sub-galleries / sub-albums on an event page, filtering out
     classic pagination, navigation menus, headers/footers, auth/social/image links.
     """
-    soup = BeautifulSoup(html, "html.parser")
+    if soup is None:
+        soup = BeautifulSoup(html, "html.parser")
     base_parsed = urlparse(page_url)
     base_host = (base_parsed.netloc or "").lower()
     base_canon = _canonical_page_url(page_url)
@@ -637,10 +651,10 @@ def analyze_html_gallery(
     headers: Any = None,
 ) -> dict[str, Any]:
     soup = BeautifulSoup(html, "html.parser")
-    best_urls, quality_choices = _extract_variants_and_urls(html, page_url, quality=_TIER_BEST)
+    best_urls, quality_choices = _extract_variants_and_urls(html, page_url, quality=_TIER_BEST, soup=soup)
     subgallery_warning: str | None = None
     try:
-        subgalleries = extract_subgalleries(html, page_url)
+        subgalleries = extract_subgalleries(html, page_url, soup=soup)
     except Exception as exc:
         subgalleries = []
         subgallery_warning = str(exc)
@@ -680,6 +694,7 @@ def analyze_html_gallery(
         "antibot_detected": antibot_detected and len(best_urls) == 0 and len(subgalleries) == 0,
         "antibot_provider": antibot_provider if (antibot_detected and len(best_urls) == 0 and len(subgalleries) == 0) else None,
         "password_failed": False,
+        "suggested_title": _extract_suggested_title(html, soup=soup),
     }
 
 
@@ -689,9 +704,13 @@ def _fetch_with_optional_unlock(
     timeout: int = 30,
 ) -> tuple[requests.Session, requests.Response, dict[str, Any]]:
     session = requests.Session()
+    if hasattr(session, "mount"):
+        session.mount("http://", _SHARED_PROBE_ADAPTER)
+        session.mount("https://", _SHARED_PROBE_ADAPTER)
     session.headers.update({"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "fr,en;q=0.9"})
 
-    resp = session.get(page_url, timeout=timeout)
+    req_timeout = (min(5, timeout), timeout) if isinstance(timeout, (int, float)) else timeout
+    resp = session.get(page_url, timeout=req_timeout)
     if resp.status_code == 401 and access_code:
         for auth in (("", access_code), (access_code, access_code)):
             r_auth = session.get(page_url, auth=auth, timeout=timeout)
@@ -751,11 +770,12 @@ def _fetch_with_optional_unlock(
     return session, resp, info
 
 
-def _extract_suggested_title(html: str) -> str | None:
+def _extract_suggested_title(html: str, *, soup: BeautifulSoup | None = None) -> str | None:
     """Extract a clean human-readable event title from og:title, h1, or <title>."""
-    if not html:
+    if not html and soup is None:
         return None
-    soup = BeautifulSoup(html, "html.parser")
+    if soup is None:
+        soup = BeautifulSoup(html, "html.parser")
     raw = ""
     og = soup.select_one('meta[property="og:title"][content]')
     if og and og.get("content"):
@@ -776,14 +796,29 @@ def _extract_suggested_title(html: str) -> str | None:
     return cleaned[:80]
 
 
+_PROBE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE_TTL_SEC = 45.0
+_SHARED_PROBE_ADAPTER = HTTPAdapter(pool_connections=12, pool_maxsize=24)
+
+
 def probe_gallery_url(page_url: str, access_code: str | None = None, timeout: int = 12) -> dict[str, Any]:
+    cache_key = (page_url.strip(), (access_code or "").strip())
+    now = time.monotonic()
+    with _PROBE_CACHE_LOCK:
+        cached = _PROBE_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _PROBE_CACHE_TTL_SEC:
+            return dict(cached[1])
+
     cloud = resolve_cloud_source(page_url, timeout=timeout)
     if cloud is not None:
         _, cloud_probe = cloud
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[cache_key] = (time.monotonic(), dict(cloud_probe))
         return cloud_probe
     session, resp, info = _fetch_with_optional_unlock(page_url, access_code=access_code, timeout=timeout)
     session.close()
-    return {
+    result = {
         "final_url": resp.url,
         "status_code": resp.status_code,
         "photo_count": info["photo_count"],
@@ -796,8 +831,14 @@ def probe_gallery_url(page_url: str, access_code: str | None = None, timeout: in
         "antibot_detected": info["antibot_detected"],
         "antibot_provider": info["antibot_provider"],
         "password_failed": info["password_failed"],
-        "suggested_title": _extract_suggested_title(resp.text),
+        "suggested_title": info.get("suggested_title") or _extract_suggested_title(resp.text),
     }
+    if not result.get("password_failed") and result.get("status_code", 200) < 500:
+        with _PROBE_CACHE_LOCK:
+            if len(_PROBE_CACHE) > 32:
+                _PROBE_CACHE.clear()
+            _PROBE_CACHE[cache_key] = (time.monotonic(), dict(result))
+    return result
 
 
 def _find_next_page_url(html: str, current_url: str, root_url: str) -> str | None:
@@ -894,7 +935,8 @@ def extract_image_urls_with_session(
     cleaned_subs = [str(u).strip() for u in (subgalleries or []) if str(u).strip()]
     if cleaned_subs:
         root_canon = _canonical_page_url(resp.url)
-        for sub_url in cleaned_subs:
+        if len(cleaned_subs) == 1:
+            sub_url = cleaned_subs[0]
             use_initial = _canonical_page_url(sub_url) == root_canon
             _paginate_single_gallery(
                 session,
@@ -907,6 +949,37 @@ def extract_image_urls_with_session(
                 seen_urls=seen_urls,
                 all_urls=all_urls,
             )
+        else:
+            def _scrape_one_sub(sub_url: str) -> list[str]:
+                local_seen: set[str] = set()
+                local_urls: list[str] = []
+                use_initial = _canonical_page_url(sub_url) == root_canon
+                _paginate_single_gallery(
+                    session,
+                    sub_url,
+                    initial_html=resp.text if use_initial else None,
+                    initial_url=resp.url if use_initial else None,
+                    quality=quality,
+                    timeout=timeout,
+                    max_pages=max_pages,
+                    seen_urls=local_seen,
+                    all_urls=local_urls,
+                )
+                return local_urls
+
+            ordered_sub_urls: list[list[str]] = [[] for _ in cleaned_subs]
+            with ThreadPoolExecutor(max_workers=min(6, len(cleaned_subs))) as pool:
+                fut_map = {pool.submit(_scrape_one_sub, su): idx for idx, su in enumerate(cleaned_subs)}
+                for fut in as_completed(fut_map):
+                    try:
+                        ordered_sub_urls[fut_map[fut]] = fut.result()
+                    except Exception:
+                        pass
+            for batch in ordered_sub_urls:
+                for u in batch:
+                    if u not in seen_urls:
+                        seen_urls.add(u)
+                        all_urls.append(u)
     else:
         _paginate_single_gallery(
             session,
@@ -948,7 +1021,7 @@ def collect_local_images(folder_path: str) -> list[Path]:
     images: list[Path] = []
     seen_resolved: set[Path] = set()
     for p in root.rglob("*"):
-        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+        if not p.is_file() or p.suffix.lower() not in ALL_MEDIA_EXTS:
             continue
         try:
             rel_parts = p.relative_to(root).parts

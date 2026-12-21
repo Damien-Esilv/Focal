@@ -167,6 +167,36 @@ async fn restart_local_server(app: tauri::AppHandle) -> Result<(), String> {
     spawn_sidecar_and_navigate(&app)
 }
 
+#[tauri::command]
+fn open_folder_native(path: String) -> Result<(), String> {
+    let target = std::path::Path::new(&path);
+    if !target.exists() || !target.is_dir() {
+        return Err(format!("Folder not found: {path}"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Failed to open Finder: {e}"))?;
+    }
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -174,7 +204,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(SidecarState(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![install_app_update, restart_local_server])
+        .invoke_handler(tauri::generate_handler![install_app_update, restart_local_server, open_folder_native])
         .setup(|app| {
             spawn_sidecar_and_navigate(app.handle())
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;

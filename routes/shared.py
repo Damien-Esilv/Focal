@@ -1,18 +1,23 @@
 """Shared request payloads, safe path validation, thumbnail LRU cache, and photo resolvers."""
 from __future__ import annotations
 
+import hashlib
 import io
+import os
 import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 from fastapi import HTTPException
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
 import core.storage as storage
 from core.config import DEFAULT_OUTPUT_DIR
+from core.media_loader import open_pil_image
 from core.scraper import collect_local_images
 
 
@@ -31,6 +36,7 @@ class DateConfigPayload(BaseModel):
     end_date: str = ""
     end_time: str = "05:00"
     mode: str = "fix_missing_or_suspect"
+    camera_offsets: dict[str, int] | None = None
 
 
 class EventPayload(BaseModel):
@@ -48,6 +54,7 @@ class EventPayload(BaseModel):
     selected_subgalleries: list[str] | None = None
     filter_blurry: bool = False
     filter_duplicates: bool = False
+    cluster_mode: str = "cooccurring"
     probe_warning: str = ""
     access_code: str = ""
     selected_person_ids: list[str] | None = None
@@ -68,6 +75,7 @@ class EventUpdatePayload(BaseModel):
     selected_subgalleries: list[str] | None = None
     filter_blurry: bool | None = None
     filter_duplicates: bool | None = None
+    cluster_mode: str | None = None
     probe_warning: str | None = None
     access_code: str | None = None
     selected_person_ids: list[str] | None = None
@@ -133,6 +141,7 @@ class FaceSelectPayload(BaseModel):
 class FolderActionPayload(BaseModel):
     path: str
     fallback_path: str | None = None
+    resolve_only: bool = False
 
 
 class AppSettingsPayload(BaseModel):
@@ -149,7 +158,7 @@ def safe_child_path(base_dir: Path, filename: str) -> Path:
     return resolved
 
 
-_THUMB_CACHE_MAX = 128
+_THUMB_CACHE_MAX = 512
 _thumb_cache_lock = threading.Lock()
 _thumb_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
 
@@ -182,24 +191,149 @@ def _thumb_cache_put(key: tuple[Any, ...] | None, val: bytes) -> None:
             _thumb_cache.popitem(last=False)
 
 
+def _open_pil_preview(src_path: Path, draft_size: tuple[int, int] | None = None) -> Image.Image:
+    """Fast JPEG preview opener using libjpeg DCT draft scaling while preserving EXIF orientation."""
+    if src_path.suffix.lower() in (".jpg", ".jpeg"):
+        try:
+            im = Image.open(src_path)
+            if draft_size is not None:
+                im.draft("RGB", draft_size)
+            transposed = ImageOps.exif_transpose(im)
+            if transposed is not im:
+                im.close()
+            return transposed
+        except Exception:
+            pass
+    return open_pil_image(src_path, transpose=True)
+
+
+def _render_jpeg_thumb_cv2_fast(src_path: Path, max_side: int, quality: int) -> bytes | None:
+    """SIMD-accelerated libjpeg-turbo thumbnailer via OpenCV for standard non-rotated JPEGs."""
+    if src_path.suffix.lower() not in (".jpg", ".jpeg"):
+        return None
+    try:
+        with Image.open(src_path) as probe:
+            w0, h0 = probe.size
+            exif = probe.getexif()
+            orient = exif.get(274, 1) if exif else 1
+        if orient != 1 or w0 <= 0 or h0 <= 0:
+            return None
+        max_dim = max(w0, h0)
+        if max_dim >= max_side * 4:
+            flag = cv2.IMREAD_REDUCED_COLOR_4
+        elif max_dim >= max_side * 2:
+            flag = cv2.IMREAD_REDUCED_COLOR_2
+        else:
+            flag = cv2.IMREAD_COLOR
+        buf_in = np.frombuffer(src_path.read_bytes(), dtype=np.uint8)
+        bgr = cv2.imdecode(buf_in, flag)
+        if bgr is None or bgr.size == 0:
+            return None
+        h, w = bgr.shape[:2]
+        if max(h, w) > max_side:
+            scale = max_side / float(max(h, w))
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            bgr = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        return enc.tobytes() if ok else None
+    except Exception:
+        return None
+
+
 def render_jpeg_thumbnail(src_path: Path, max_side: int = 900, quality: int = 86) -> bytes:
     key = _thumb_cache_key(src_path, "thumb", max_side, quality)
     cached = _thumb_cache_get(key)
     if cached is not None:
         return cached
-    with Image.open(src_path) as img:
-        try:
-            img.draft("RGB", (max_side * 2, max_side * 2))
-        except Exception:
-            pass
-        img = ImageOps.exif_transpose(img)
+    fast_data = _render_jpeg_thumb_cv2_fast(src_path, max_side, quality)
+    if fast_data is not None:
+        _thumb_cache_put(key, fast_data)
+        return fast_data
+    img = _open_pil_preview(src_path, draft_size=(max_side, max_side))
+    try:
         rgb = img if img.mode == "RGB" else img.convert("RGB")
-        rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        resample = Image.Resampling.BILINEAR if max_side >= 1400 else Image.Resampling.LANCZOS
+        rgb.thumbnail((max_side, max_side), resample)
         buf = io.BytesIO()
-        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+        rgb.save(buf, format="JPEG", quality=quality)
         data = buf.getvalue()
+    finally:
+        img.close()
     _thumb_cache_put(key, data)
     return data
+
+
+def render_full_jpeg(src_path: Path, quality: int = 95) -> bytes:
+    """Convert non-browser-native images (HEIC/RAW) to full original resolution JPEG with zero downscaling."""
+    key = _thumb_cache_key(src_path, "full_orig", quality)
+    cached = _thumb_cache_get(key)
+    if cached is not None:
+        return cached
+    img = open_pil_image(src_path, transpose=True)
+    try:
+        rgb = img if img.mode == "RGB" else img.convert("RGB")
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=quality)
+        data = buf.getvalue()
+    finally:
+        img.close()
+    _thumb_cache_put(key, data)
+    return data
+
+
+def _render_face_crop_cv2_fast(src_path: Path, bbox_norm: list[float], size: int) -> bytes | None:
+    """SIMD-accelerated libjpeg-turbo face crop via OpenCV for standard non-rotated JPEGs."""
+    if src_path.suffix.lower() not in (".jpg", ".jpeg"):
+        return None
+    try:
+        with Image.open(src_path) as probe:
+            w0, h0 = probe.size
+            exif = probe.getexif()
+            orient = exif.get(274, 1) if exif else 1
+        if orient != 1 or w0 <= 0 or h0 <= 0:
+            return None
+        est_side = max(abs(bbox_norm[2] - bbox_norm[0]) * w0, abs(bbox_norm[3] - bbox_norm[1]) * h0) * 1.45
+        if est_side >= size * 4.2:
+            flag = cv2.IMREAD_REDUCED_COLOR_4
+        elif est_side >= size * 1.8:
+            flag = cv2.IMREAD_REDUCED_COLOR_2
+        else:
+            flag = cv2.IMREAD_COLOR
+        buf_in = np.frombuffer(src_path.read_bytes(), dtype=np.uint8)
+        bgr = cv2.imdecode(buf_in, flag)
+        if bgr is None or bgr.size == 0:
+            return None
+        h, w = bgr.shape[:2]
+        x1 = bbox_norm[0] * w
+        y1 = bbox_norm[1] * h
+        x2 = bbox_norm[2] * w
+        y2 = bbox_norm[3] * h
+        bw = max(1.0, x2 - x1)
+        bh = max(1.0, y2 - y1)
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+        half = max(bw, bh) * 1.45 * 0.5
+        left = int(round(max(0.0, cx - half)))
+        top = int(round(max(0.0, cy - half)))
+        right = int(round(min(float(w), cx + half)))
+        bottom = int(round(min(float(h), cy + half)))
+        crop = bgr[top:bottom, left:right] if (right > left and bottom > top) else bgr
+        ch, cw = crop.shape[:2]
+        if ch <= 0 or cw <= 0:
+            return None
+        # Center-square crop if near image border so aspect ratio stays 1:1 without distortion
+        if cw != ch:
+            sq = min(cw, ch)
+            sx = (cw - sq) // 2
+            sy = (ch - sq) // 2
+            crop = crop[sy : sy + sq, sx : sx + sq]
+        interp = cv2.INTER_AREA if min(crop.shape[:2]) >= size else cv2.INTER_LINEAR
+        resized = cv2.resize(crop, (size, size), interpolation=interp)
+        ok, enc = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+        return enc.tobytes() if ok else None
+    except Exception:
+        return None
 
 
 def render_face_crop(src_path: Path, bbox_norm: list[float], size: int = 160) -> bytes:
@@ -208,12 +342,24 @@ def render_face_crop(src_path: Path, bbox_norm: list[float], size: int = 160) ->
     cached = _thumb_cache_get(key)
     if cached is not None:
         return cached
-    with Image.open(src_path) as img:
+    fast_data = _render_face_crop_cv2_fast(src_path, bbox_norm, size)
+    if fast_data is not None:
+        _thumb_cache_put(key, fast_data)
+        return fast_data
+    draft_target: tuple[int, int] | None = None
+    if src_path.suffix.lower() in (".jpg", ".jpeg"):
         try:
-            img.draft("RGB", (1400, 1400))
+            with Image.open(src_path) as probe:
+                w0, h0 = probe.size
+            max_dim = max(w0, h0)
+            est_side = max(abs(bbox_norm[2] - bbox_norm[0]), abs(bbox_norm[3] - bbox_norm[1])) * max_dim * 1.45
+            if est_side > size * 2.5:
+                scale = max(0.125, (size * 2.0) / est_side)
+                draft_target = (max(size * 2, int(w0 * scale)), max(size * 2, int(h0 * scale)))
         except Exception:
-            pass
-        img = ImageOps.exif_transpose(img)
+            draft_target = None
+    img = _open_pil_preview(src_path, draft_size=draft_target)
+    try:
         rgb = img if img.mode == "RGB" else img.convert("RGB")
         w, h = rgb.size
         x1 = bbox_norm[0] * w
@@ -236,9 +382,45 @@ def render_face_crop(src_path: Path, bbox_norm: list[float], size: int = 160) ->
             crop = rgb.crop((left, top, right, bottom))
         crop = ImageOps.fit(crop, (size, size), method=Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        crop.save(buf, format="JPEG", quality=88, optimize=True)
+        crop.save(buf, format="JPEG", quality=86)
         data = buf.getvalue()
+    finally:
+        img.close()
     _thumb_cache_put(key, data)
+    return data
+
+
+def render_cluster_avatar_cached(event_id: str, src_path: Path, bbox_norm: list[float], size: int = 160) -> bytes:
+    """Return a tiny ~4KB circular avatar JPEG, cached in both RAM LRU and cache/<event_id>/cluster_thumbs/."""
+    rounded = tuple(round(float(v), 4) for v in bbox_norm)
+    mem_key = _thumb_cache_key(src_path, "crop", rounded, size)
+    cached = _thumb_cache_get(mem_key)
+    if cached is not None:
+        return cached
+    disk_path: Path | None = None
+    try:
+        st = src_path.stat()
+        sig = f"{src_path.name}|{st.st_mtime_ns}|{st.st_size}|{rounded}|{size}"
+        digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:20]
+        thumbs_dir = storage.CACHE_DIR / str(event_id) / "cluster_thumbs"
+        disk_path = thumbs_dir / f"{digest}.jpg"
+        if disk_path.exists() and disk_path.is_file():
+            raw = disk_path.read_bytes()
+            if raw:
+                _thumb_cache_put(mem_key, raw)
+                return raw
+    except OSError:
+        disk_path = None
+
+    data = render_face_crop(src_path, bbox_norm, size=size)
+    if disk_path is not None and data:
+        try:
+            disk_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = disk_path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, disk_path)
+        except OSError:
+            pass
     return data
 
 

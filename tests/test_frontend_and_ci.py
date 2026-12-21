@@ -243,7 +243,8 @@ def test_dom_ids_overnight_date_and_default_selection_wiring():
     assert "lightbox-person-footer" in html
     assert "openFacePicker(res.person, photo.filename)" in all_js
 
-    assert 'rematchBtn.classList.toggle("hidden", !cs.has_embeddings)' in all_js
+    assert "btn-run-rematch" not in html and "btn-force-reindex" not in html
+    assert 'clearBtn.classList.toggle("hidden", !hasCache)' in all_js
     assert "probe-status-box" in html and "step1-subgalleries-panel" in html and "step3-subgalleries-field" in html
     assert "btn-download-results-zip" in html and "results-sort" in html and "ALL_RESULTS_ID" in all_js
     assert '"Downloads"' in (PROJECT_ROOT / "core" / "config.py").read_text(encoding="utf-8")

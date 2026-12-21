@@ -181,6 +181,7 @@ def get_provider_options(provider_name: str, cache_root: Path | None = None) -> 
         ov_cache.mkdir(parents=True, exist_ok=True)
         return {
             "cache_dir": str(ov_cache),
+            "device_type": os.environ.get("FOCAL_OPENVINO_DEVICE", "AUTO:GPU,CPU"),
         }
     if provider_name == "DmlExecutionProvider":
         return {"device_id": 0}

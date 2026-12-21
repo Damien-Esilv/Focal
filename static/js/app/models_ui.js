@@ -94,6 +94,8 @@
           }
         });
         if (!$("settings-modal").classList.contains("hidden")) renderSettingsModal();
+        if (FA.renderPetSensitivityState) FA.renderPetSensitivityState();
+        if (FA.syncNewPetModelGate) FA.syncNewPetModelGate();
       }
 
       if (["completed", "cancelled", "error"].includes(snap.status)) {
@@ -130,7 +132,25 @@
     if (!$("settings-modal").classList.contains("hidden")) {
       renderSettingsModal();
     }
+    if (FA.renderPetSensitivityState) FA.renderPetSensitivityState();
+    if (FA.syncNewPetModelGate) FA.syncNewPetModelGate();
     return state.modelsStatus;
+  }
+
+  async function downloadPetModels() {
+    const data = state.modelsStatus || (await refreshModelsStatus());
+    const models = (data && Array.isArray(data.models)) ? data.models : [];
+    const activeVariant = (data && data.active_pet_variant) || "base";
+    const reidId = activeVariant === "small" ? "pet_reid_megadescriptor_small" : "pet_reid_megadescriptor_base";
+    const wanted = ["pet_detector", reidId].filter((id) => {
+      const m = models.find((item) => item.id === id);
+      return !m || (!m.installed && !m.downloading);
+    });
+    if (!wanted.length) {
+      await refreshModelsStatus();
+      return;
+    }
+    await triggerModelDownload(wanted);
   }
 
   async function triggerModelDownload(modelIds) {
@@ -276,6 +296,8 @@
           const res = await api(`/api/models/${encodeURIComponent(m.id)}`, { method: "DELETE" });
           state.modelsStatus = res.models;
           renderSettingsModal();
+          if (FA.renderPetSensitivityState) FA.renderPetSensitivityState();
+          if (FA.syncNewPetModelGate) FA.syncNewPetModelGate();
           showToast(t("toast_model_deleted", { mb: Number(m.disk_mb || m.estimated_mb).toFixed(1) }));
         } catch (err) {
           showToast(err.message, true);
@@ -320,6 +342,7 @@
     container.appendChild(humanGroup);
 
     const petGroup = document.createElement("div");
+    petGroup.dataset.modelGroup = "pet";
     petGroup.className = "settings-model-group";
     petGroup.innerHTML = `<span class="settings-group-label">${window.FFComponents.escapeHtml(t("settings_group_pets"))}</span>`;
     for (const m of petDetModels) {
@@ -343,7 +366,7 @@
     container.appendChild(petGroup);
   }
 
-  async function openSettingsModal() {
+  async function openSettingsModal(opts = {}) {
     setDrawerOpen(false);
     state.autoBundleNotice = false;
     const modalAuto = $("modal-auto-clear-cache");
@@ -352,6 +375,12 @@
     $("settings-modal").classList.remove("hidden");
     syncScrollLock();
     await refreshModelsStatus();
+    if (opts && opts.scrollTo === "pet") {
+      requestAnimationFrame(() => {
+        const petEl = document.querySelector('#settings-models-list [data-model-group="pet"]');
+        if (petEl) petEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
   }
 
   function closeSettingsModal() {
@@ -401,6 +430,8 @@
     renderModelDownloadWidget,
     attachModelDownloadStream,
     refreshModelsStatus,
+    downloadPetModels,
+    openSettingsModal,
     renderSettingsModal,
     closeSettingsModal,
     bindModelsHandlers,

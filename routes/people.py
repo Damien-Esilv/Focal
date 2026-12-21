@@ -12,6 +12,7 @@ from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 
 from core.config import IMAGE_EXTS
+from core.media_loader import MediaDecodeError, load_image_bgr_strict
 from core.face_engine import (
     engine,
     load_person_ref_embeddings,
@@ -36,7 +37,9 @@ from core.storage import (
     get_person_ref_cache_path,
     list_people,
     remove_person_photo_record,
+    restore_person,
     save_person_photos,
+    trash_person,
     update_person,
 )
 from routes.shared import (
@@ -267,10 +270,18 @@ def api_analyze_pending_people(payload: EnsureSelectionModelsPayload | None = No
 
 @router.delete("/api/people/{person_id}")
 def api_delete_person(person_id: str) -> dict[str, Any]:
-    ok = delete_person(person_id)
-    if not ok:
+    info = trash_person(person_id)
+    if not info:
         raise HTTPException(status_code=404, detail="Personne introuvable.")
-    return {"deleted": True}
+    return {"deleted": True, "id": info["id"], "name": info["name"]}
+
+
+@router.post("/api/people/{person_id}/restore")
+def api_restore_person(person_id: str) -> dict[str, Any]:
+    restored = restore_person(person_id)
+    if not restored:
+        raise HTTPException(status_code=404, detail="Personne introuvable dans la corbeille.")
+    return {"restored": True, "person": restored}
 
 
 @router.post("/api/people/{person_id}/photos")
@@ -286,6 +297,7 @@ async def api_upload_person_photos(
     ref_cache = get_person_ref_cache_path(person_id)
     emb_map = load_person_ref_embeddings(ref_cache)
     added_names: list[str] = []
+    decode_errors: list[dict[str, str]] = []
 
     kind = person.get("kind", "person")
     models_ready = are_models_ready_for_kind(kind)
@@ -314,6 +326,15 @@ async def api_upload_person_photos(
             continue
         existing_hashes.add(sha)
         dest.write_bytes(content)
+
+        # Validate image readability immediately so corrupted/unsupported HEIC/AVIF files return an explicit error
+        try:
+            load_image_bgr_strict(dest)
+        except MediaDecodeError as exc:
+            dest.unlink(missing_ok=True)
+            existing_hashes.discard(sha)
+            decode_errors.append({"filename": orig_name, "code": exc.code, "detail": exc.detail})
+            continue
 
         if not models_ready:
             record = {
@@ -361,6 +382,7 @@ async def api_upload_person_photos(
         "auto_resolved": auto_resolved,
         "shared_to": shared_to,
         "models_pending": not models_ready,
+        "decode_errors": decode_errors,
     }
 
 

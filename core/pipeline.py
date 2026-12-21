@@ -21,6 +21,7 @@ from core.face_engine import (
     save_person_ref_embeddings,
 )
 from core.geo_exif import build_chronological_positions, prepare_metadata_plan, write_prepared_metadata
+from core.media_loader import extract_zip_source
 from core.model_hub import (
     HUMAN_MODEL_ID,
     PET_DETECTOR_ID,
@@ -31,9 +32,11 @@ from core.model_hub import (
 from core.pet_engine import COLLAR_DIM, pet_engine, resolve_pet_references
 from core.scraper import collect_local_images, download_images, extract_image_urls_with_session
 from core.storage import (
+    build_event_source_signature,
     clear_event_cache,
     get_app_settings,
     get_event,
+    get_event_cache_state,
     get_event_embeddings_path,
     get_event_photos_dir,
     get_person,
@@ -81,6 +84,18 @@ def index_event_media(
             else [np.zeros(4, dtype=np.float32) for _ in range(existing["face_bboxes"].shape[0])]
         )
         face_scores = existing["face_scores"].tolist()
+        raw_fs = existing.get("face_sharpness")
+        face_sharpness = (
+            raw_fs.tolist()
+            if raw_fs is not None and raw_fs.shape[0] == existing["face_bboxes"].shape[0]
+            else [0.0 for _ in range(existing["face_bboxes"].shape[0])]
+        )
+        raw_ff = existing.get("face_frontality")
+        face_frontality = (
+            raw_ff.tolist()
+            if raw_ff is not None and raw_ff.shape[0] == existing["face_bboxes"].shape[0]
+            else [0.0 for _ in range(existing["face_bboxes"].shape[0])]
+        )
 
         if include_pets and ("pet" not in indexed_modes or saved_pet_variant != pet_variant):
             pet_file_indices: list[int] = []
@@ -115,6 +130,8 @@ def index_event_media(
         face_bboxes = []
         face_bboxes_norm = []
         face_scores = []
+        face_sharpness = []
+        face_frontality = []
         pet_file_indices = []
         pet_embs = []
         pet_bboxes = []
@@ -154,6 +171,8 @@ def index_event_media(
             "face_bboxes": np.stack(face_bboxes, axis=0) if face_bboxes else np.zeros((0, 4), dtype=np.float32),
             "face_bboxes_norm": np.stack(face_bboxes_norm, axis=0) if face_bboxes_norm else np.zeros((0, 4), dtype=np.float32),
             "face_scores": np.array(face_scores, dtype=np.float32),
+            "face_sharpness": np.array(face_sharpness, dtype=np.float32),
+            "face_frontality": np.array(face_frontality, dtype=np.float32),
             "pet_file_indices": np.array(pet_file_indices, dtype=np.int32),
             "pet_embeddings": np.stack(pet_embs, axis=0) if pet_embs else np.zeros((0, 512), dtype=np.float32),
             "pet_bboxes": np.stack(pet_bboxes, axis=0) if pet_bboxes else np.zeros((0, 4), dtype=np.float32),
@@ -169,31 +188,61 @@ def index_event_media(
         if include_pets:
             pet_engine.ensure_loaded(variant=pet_variant)
 
-        workers = engine.hardware["decode_workers"]
-        prefetch_limit = workers * 2
+        workers = max(1, int(engine.hardware.get("decode_workers", 4)))
+        # Bounded producer-consumer queue: workers push decoded full-res images as soon as ready
+        # (eliminates head-of-line blocking on large RAW/HEIC/40MP files while capping peak RAM).
+        queue_cap = max(2, min(4, workers))
+        decoded_q: queue.Queue[tuple[Path, bool, bool, np.ndarray | None] | None] = queue.Queue(maxsize=queue_cap)
+        stop_producers = threading.Event()
+        work_iter = iter(work_items)
+        iter_lock = threading.Lock()
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            pending = deque()
-            item_iter = iter(work_items)
-
-            for _ in range(min(prefetch_limit, len(work_items))):
-                p, nh, np_ = next(item_iter)
-                pending.append((p, nh, np_, pool.submit(FaceEngine.load_image_bgr, p)))
-
-            while pending:
+        def _producer() -> None:
+            while not stop_producers.is_set():
                 if cancel_event and cancel_event.is_set():
-                    for _, _, _, fut in pending:
-                        fut.cancel()
                     break
+                with iter_lock:
+                    try:
+                        p, nh, np_ = next(work_iter)
+                    except StopIteration:
+                        break
+                bgr_img = FaceEngine.load_image_bgr(p)
+                while not stop_producers.is_set():
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    try:
+                        decoded_q.put((p, nh, np_, bgr_img), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
 
-                path, need_h, need_p, fut = pending.popleft()
+        producer_threads = [
+            threading.Thread(target=_producer, daemon=True, name=f"focal-decode-{i}")
+            for i in range(min(workers, len(work_items)))
+        ]
+        for th in producer_threads:
+            th.start()
+
+        def _sentinel_watcher() -> None:
+            for th in producer_threads:
+                th.join()
+            decoded_q.put(None)
+
+        watcher = threading.Thread(target=_sentinel_watcher, daemon=True, name="focal-decode-watcher")
+        watcher.start()
+
+        try:
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    stop_producers.set()
+                    break
                 try:
-                    n_p, n_nh, n_np = next(item_iter)
-                    pending.append((n_p, n_nh, n_np, pool.submit(FaceEngine.load_image_bgr, n_p)))
-                except StopIteration:
-                    pass
-
-                bgr = fut.result()
+                    item = decoded_q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                path, need_h, need_p, bgr = item
                 if path.name in file_idx_by_name:
                     file_idx = file_idx_by_name[path.name]
                 else:
@@ -209,6 +258,8 @@ def index_event_media(
                         face_bboxes.append(np.asarray(face["bbox"], dtype=np.float32))
                         face_bboxes_norm.append(np.asarray(face["bbox_norm"], dtype=np.float32))
                         face_scores.append(float(face["det_score"]))
+                        face_sharpness.append(float(face.get("sharpness", 0.0)))
+                        face_frontality.append(float(face.get("frontality", 0.0)))
 
                 if need_p:
                     pets = pet_engine.extract_pets_from_bgr(bgr)
@@ -227,6 +278,9 @@ def index_event_media(
                     on_progress(done_count, total, path.name)
                 if done_count % 200 == 0:
                     engine.save_index(cache_npz, _build_snapshot())
+        finally:
+            stop_producers.set()
+            watcher.join(timeout=2.0)
 
     if not (cancel_event and cancel_event.is_set()):
         if include_humans:
@@ -655,7 +709,8 @@ class PipelineManager:
             source = (event.get("source") or "").strip()
 
             if job.mode == "rematch":
-                if source_type == "folder" and source:
+                is_zip_src = source_type == "folder" and bool(source) and Path(source).expanduser().suffix.lower() == ".zip"
+                if source_type == "folder" and source and not is_zip_src:
                     local_paths = collect_local_images(source)
                     photo_map = {p.name: p for p in local_paths}
                 else:
@@ -724,85 +779,186 @@ class PipelineManager:
                     raise ValueError("Veuillez renseigner l'URL du site ou le dossier source.")
 
                 if source_type == "folder":
-                    job.update(
-                        phase="scrape",
-                        message="Reading local folder…",
-                        message_key="job_msg_read_folder",
-                        current=0,
-                        total=0,
-                    )
-                    local_paths = collect_local_images(source)
-                    if not local_paths:
-                        raise ValueError("Aucune photo trouvée dans le dossier source.")
-                    photo_map = {p.name: p for p in local_paths}
+                    src_path = Path(source).expanduser()
+                    if src_path.is_file() and src_path.suffix.lower() == ".zip":
+                        expected_sig = build_event_source_signature(event)
+                        cstate = get_event_cache_state(event["id"])
+                        photos_dir = get_event_photos_dir(event["id"])
+                        existing_cached = [
+                            p
+                            for p in sorted(photos_dir.iterdir())
+                            if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part")
+                        ]
+                        can_reuse_zip = (
+                            bool(cstate.get("download_complete"))
+                            and not cstate.get("source_changed")
+                            and (cstate.get("source_signature") is None or cstate.get("source_signature") == expected_sig)
+                            and len(existing_cached) > 0
+                        )
+                        if can_reuse_zip:
+                            set_event_download_complete(event["id"], True, source_signature=expected_sig)
+                            job.update(
+                                phase="download",
+                                message=f"Using {len(existing_cached)} cached HD photos…",
+                                message_key="job_msg_reuse_cache",
+                                message_params={"count": len(existing_cached)},
+                                current=len(existing_cached),
+                                total=len(existing_cached),
+                            )
+                            photo_map = {p.name: p for p in existing_cached}
+                        else:
+                            job.update(
+                                phase="download",
+                                message="Extracting ZIP archive…",
+                                message_key="job_msg_extract_zip",
+                                current=0,
+                                total=0,
+                            )
+                            if not is_event_download_complete(event["id"]) or cstate.get("source_changed") or (
+                                cstate.get("source_signature") not in (None, expected_sig)
+                            ):
+                                clear_event_cache(event["id"])
+                            set_event_download_complete(event["id"], False, source_signature=expected_sig)
+                            photos_dir = get_event_photos_dir(event["id"])
+                            try:
+                                extracted = extract_zip_source(
+                                    src_path.resolve(),
+                                    photos_dir,
+                                    on_progress=lambda cur, tot, name: job.update(
+                                        phase="download",
+                                        message=f"Extracting ZIP: {cur}/{tot} ({name})",
+                                        message_key="job_msg_extract_zip_progress",
+                                        message_params={"cur": cur, "tot": tot, "name": name},
+                                        current=cur,
+                                        total=tot,
+                                    ),
+                                    cancel_event=job.cancel_event,
+                                )
+                            except Exception:
+                                clear_event_cache(event["id"])
+                                raise
+                            if job.cancel_event.is_set():
+                                clear_event_cache(event["id"])
+                                job.update(
+                                    status="cancelled",
+                                    message="Search cancelled (partial cache cleared).",
+                                    message_key="job_msg_cancelled_clean",
+                                )
+                                return
+                            if not extracted:
+                                clear_event_cache(event["id"])
+                                raise ValueError("Aucune photo trouvée dans l'archive ZIP.")
+                            set_event_download_complete(event["id"], True, source_signature=expected_sig)
+                            photo_map = {p.name: p for p in extracted}
+                    else:
+                        job.update(
+                            phase="scrape",
+                            message="Reading local folder…",
+                            message_key="job_msg_read_folder",
+                            current=0,
+                            total=0,
+                        )
+                        local_paths = collect_local_images(source)
+                        if not local_paths:
+                            raise ValueError("Aucune photo trouvée dans le dossier source.")
+                        photo_map = {p.name: p for p in local_paths}
                 else:
                     known_subs = event.get("subgalleries") or []
                     selected_subs = event.get("selected_subgalleries")
                     if known_subs and isinstance(selected_subs, list) and len(selected_subs) == 0:
                         raise ValueError("Aucune sous-galerie sélectionnée.")
-                    job.update(
-                        phase="scrape",
-                        message="Extracting full-resolution photo links…",
-                        message_key="job_msg_scrape_links",
-                        current=0,
-                        total=0,
-                    )
-                    urls, dl_session = extract_image_urls_with_session(
-                        source,
-                        access_code=event.get("access_code") or None,
-                        quality=event.get("selected_quality") or "best",
-                        subgalleries=selected_subs if (known_subs and selected_subs) else None,
-                    )
-                    if not urls:
-                        raise ValueError("Aucune photo haute qualité trouvée sur cette page.")
-                    if job.cancel_event.is_set():
-                        job.update(status="cancelled", message="Search cancelled.", message_key="job_msg_cancelled")
-                        return
 
-                    job.update(
-                        phase="download",
-                        message=f"Downloading full-resolution photos ({len(urls)} photos)…",
-                        message_key="job_msg_dl_start",
-                        message_params={"total": len(urls)},
-                        current=0,
-                        total=len(urls),
-                    )
-                    if not is_event_download_complete(event["id"]):
-                        clear_event_cache(event["id"])
-                    set_event_download_complete(event["id"], False)
+                    expected_sig = build_event_source_signature(event)
+                    cstate = get_event_cache_state(event["id"])
                     photos_dir = get_event_photos_dir(event["id"])
-                    try:
-                        downloaded = download_images(
-                            urls,
-                            photos_dir,
-                            max_workers=engine.hardware["download_workers"],
-                            on_progress=lambda cur, tot, name: job.update(
-                                phase="download",
-                                message=f"HD download: {cur}/{tot} ({name})",
-                                message_key="job_msg_dl_progress",
-                                message_params={"cur": cur, "tot": tot, "name": name},
-                                current=cur,
-                                total=tot,
-                            ),
-                            cancel_event=job.cancel_event,
-                            session=dl_session,
-                        )
-                    except Exception:
-                        clear_event_cache(event["id"])
-                        raise
-                    if job.cancel_event.is_set():
-                        clear_event_cache(event["id"])
+                    existing_cached = [
+                        p
+                        for p in sorted(photos_dir.iterdir())
+                        if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part")
+                    ]
+                    can_reuse_url_cache = (
+                        bool(cstate.get("download_complete"))
+                        and not cstate.get("source_changed")
+                        and (cstate.get("source_signature") is None or cstate.get("source_signature") == expected_sig)
+                        and len(existing_cached) > 0
+                    )
+                    if can_reuse_url_cache:
+                        set_event_download_complete(event["id"], True, source_signature=expected_sig)
                         job.update(
-                            status="cancelled",
-                            message="Search cancelled (partial cache cleared).",
-                            message_key="job_msg_cancelled_clean",
+                            phase="download",
+                            message=f"Using {len(existing_cached)} cached HD photos…",
+                            message_key="job_msg_reuse_cache",
+                            message_params={"count": len(existing_cached)},
+                            current=len(existing_cached),
+                            total=len(existing_cached),
                         )
-                        return
-                    if not downloaded:
-                        clear_event_cache(event["id"])
-                        raise ValueError("Impossible de télécharger les photos depuis cette URL.")
-                    set_event_download_complete(event["id"], True)
-                    photo_map = {p.name: p for p in downloaded}
+                        photo_map = {p.name: p for p in existing_cached}
+                    else:
+                        job.update(
+                            phase="scrape",
+                            message="Extracting full-resolution photo links…",
+                            message_key="job_msg_scrape_links",
+                            current=0,
+                            total=0,
+                        )
+                        urls, dl_session = extract_image_urls_with_session(
+                            source,
+                            access_code=event.get("access_code") or None,
+                            quality=event.get("selected_quality") or "best",
+                            subgalleries=selected_subs if (known_subs and selected_subs) else None,
+                        )
+                        if not urls:
+                            raise ValueError("Aucune photo haute qualité trouvée sur cette page.")
+                        if job.cancel_event.is_set():
+                            job.update(status="cancelled", message="Search cancelled.", message_key="job_msg_cancelled")
+                            return
+
+                        job.update(
+                            phase="download",
+                            message=f"Downloading full-resolution photos ({len(urls)} photos)…",
+                            message_key="job_msg_dl_start",
+                            message_params={"total": len(urls)},
+                            current=0,
+                            total=len(urls),
+                        )
+                        if not is_event_download_complete(event["id"]) or cstate.get("source_changed") or (
+                            cstate.get("source_signature") not in (None, expected_sig)
+                        ):
+                            clear_event_cache(event["id"])
+                        set_event_download_complete(event["id"], False, source_signature=expected_sig)
+                        photos_dir = get_event_photos_dir(event["id"])
+                        try:
+                            downloaded = download_images(
+                                urls,
+                                photos_dir,
+                                max_workers=engine.hardware["download_workers"],
+                                on_progress=lambda cur, tot, name: job.update(
+                                    phase="download",
+                                    message=f"HD download: {cur}/{tot} ({name})",
+                                    message_key="job_msg_dl_progress",
+                                    message_params={"cur": cur, "tot": tot, "name": name},
+                                    current=cur,
+                                    total=tot,
+                                ),
+                                cancel_event=job.cancel_event,
+                                session=dl_session,
+                            )
+                        except Exception:
+                            clear_event_cache(event["id"])
+                            raise
+                        if job.cancel_event.is_set():
+                            clear_event_cache(event["id"])
+                            job.update(
+                                status="cancelled",
+                                message="Search cancelled (partial cache cleared).",
+                                message_key="job_msg_cancelled_clean",
+                            )
+                            return
+                        if not downloaded:
+                            clear_event_cache(event["id"])
+                            raise ValueError("Impossible de télécharger les photos depuis cette URL.")
+                        set_event_download_complete(event["id"], True, source_signature=expected_sig)
+                        photo_map = {p.name: p for p in downloaded}
 
                 # 2. Index faces & pets (cached incrementally)
                 photo_list = list(photo_map.values())
@@ -968,6 +1124,18 @@ class PipelineManager:
                 current=1,
                 total=1,
             )
+            if event.get("cluster_mode", "cooccurring") != "off":
+                def _prewarm_clusters(ev_snap: dict[str, Any]) -> None:
+                    try:
+                        from routes.results import _compute_event_clusters, warm_and_attach_cluster_avatars
+
+                        _, cl_list = _compute_event_clusters(ev_snap)
+                        if cl_list:
+                            warm_and_attach_cluster_avatars(ev_snap, cl_list, attach_data_urls=False)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_prewarm_clusters, args=(dict(event),), daemon=True).start()
         except Exception as exc:
             job.update(
                 status="error",
@@ -1100,6 +1268,87 @@ def _filter_person_matches(
     return final_rows, blur_dropped, dup_dropped
 
 
+def _build_burst_groups(
+    rows_all: list[dict[str, Any]],
+    kept_filenames: set[str],
+    metrics_cache: dict[str, tuple[float, int]],
+    exif_dt_map: dict[str, str | None],
+) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[str, int, bool]]]:
+    """
+    Group burst near-duplicate shots per person (perceptual dHash <= 6 OR EXIF timestamp delta <= 2s).
+    Returns:
+      - burst_groups: {burst_id: {"best": fname, "members": [{filename, score, sharpness, kept}, ...]}}
+      - file_to_burst: {filename: (burst_id, burst_size, is_best)}
+    """
+    if len(rows_all) < 2:
+        return {}, {}
+
+    from datetime import datetime as _dt
+
+    def _parse_ts(val: str | None) -> float | None:
+        if not val:
+            return None
+        try:
+            return _dt.strptime(val[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+        except Exception:
+            return None
+
+    def _row_sharp(r: dict[str, Any]) -> float:
+        s = r.get("sharpness")
+        if s is not None and float(s) > 0:
+            return float(s)
+        return float(metrics_cache.get(r["filename"], (0.0, 0))[0])
+
+    # Sort descending by composite quality so canonical anchor is the sharpest/best match
+    ordered = sorted(rows_all, key=lambda r: (float(r.get("score", 0.0)), _row_sharp(r)), reverse=True)
+    clusters: list[list[dict[str, Any]]] = []
+    cluster_hashes: list[int] = []
+    cluster_times: list[float | None] = []
+
+    for r in ordered:
+        fn = r["filename"]
+        _, dh = metrics_cache.get(fn, (0.0, 0))
+        ts = _parse_ts(exif_dt_map.get(fn))
+        placed = False
+        for c_idx, ch in enumerate(cluster_hashes):
+            dh_close = dh != 0 and ch != 0 and (dh ^ ch).bit_count() <= (_DUPLICATE_DHASH_MAX_DIST + 1)
+            ct = cluster_times[c_idx]
+            ts_close = ts is not None and ct is not None and abs(ts - ct) <= 2.0
+            if dh_close or (ts_close and (dh == 0 or ch == 0 or (dh ^ ch).bit_count() <= 14)):
+                clusters[c_idx].append(r)
+                placed = True
+                break
+        if not placed:
+            clusters.append([r])
+            cluster_hashes.append(dh)
+            cluster_times.append(ts)
+
+    burst_groups: dict[str, dict[str, Any]] = {}
+    file_to_burst: dict[str, tuple[str, int, bool]] = {}
+    b_counter = 0
+    for members in clusters:
+        if len(members) < 2:
+            continue
+        b_counter += 1
+        bid = f"burst_{b_counter:03d}"
+        best_fn = members[0]["filename"]
+        member_list = []
+        for m in members:
+            fn = m["filename"]
+            member_list.append(
+                {
+                    "filename": fn,
+                    "score": round(float(m.get("score", 0.0)), 4),
+                    "sharpness": round(_row_sharp(m), 2),
+                    "kept": fn in kept_filenames,
+                    "is_best": fn == best_fn,
+                }
+            )
+            file_to_burst[fn] = (bid, len(members), fn == best_fn)
+        burst_groups[bid] = {"burst_id": bid, "best": best_fn, "members": member_list}
+    return burst_groups, file_to_burst
+
+
 def export_matches(
     *,
     event: dict[str, Any],
@@ -1134,19 +1383,21 @@ def export_matches(
     filter_blurry = bool(event.get("filter_blurry", False))
     filter_duplicates = bool(event.get("filter_duplicates", False))
     metrics_cache: dict[str, tuple[float, int]] = {}
-    if filter_blurry or filter_duplicates:
-        unique_q_files = {
-            r["filename"]: photo_map[r["filename"]]
-            for pid in person_names
-            for r in raw_matches.get(pid, [])
-            if r.get("filename") in photo_map and photo_map[r["filename"]].exists()
-        }
-        if len(unique_q_files) > 1:
-            q_workers = max(2, min(engine.hardware.get("decode_workers", 4), len(unique_q_files)))
-            with ThreadPoolExecutor(max_workers=q_workers) as pool:
-                futs = {pool.submit(_compute_image_quality_metrics, p): fn for fn, p in unique_q_files.items()}
-                for fut in as_completed(futs):
-                    metrics_cache[futs[fut]] = fut.result()
+    unique_q_files = {
+        r["filename"]: photo_map[r["filename"]]
+        for pid in person_names
+        for r in raw_matches.get(pid, [])
+        if r.get("filename") in photo_map and photo_map[r["filename"]].exists()
+    }
+    if len(unique_q_files) > 1:
+        q_workers = max(2, min(engine.hardware.get("decode_workers", 4), len(unique_q_files)))
+        with ThreadPoolExecutor(max_workers=q_workers) as pool:
+            futs = {pool.submit(_compute_image_quality_metrics, p): fn for fn, p in unique_q_files.items()}
+            for fut in as_completed(futs):
+                metrics_cache[futs[fut]] = fut.result()
+    elif len(unique_q_files) == 1:
+        only_fn, only_p = next(iter(unique_q_files.items()))
+        metrics_cache[only_fn] = _compute_image_quality_metrics(only_p)
 
     filtered_blur_files: set[str] = set()
     filtered_dup_files: set[str] = set()
@@ -1246,9 +1497,13 @@ def export_matches(
                 except Exception:
                     bbox_norm = None
 
+        sharp_val = r.get("sharpness")
+        if sharp_val is None or float(sharp_val) <= 0.0:
+            sharp_val = round(float(metrics_cache.get(fname, (0.0, 0))[0]), 2)
         match_entry: dict[str, Any] = {
             "filename": fname,
             "score": r["score"],
+            "sharpness": round(float(sharp_val), 2),
             "gps_status": meta["gps_status"],
             "date_status": meta["date_status"],
             "exif_datetime": meta["exif_datetime"],
@@ -1318,12 +1573,27 @@ def export_matches(
         if person_dir.exists() and not any(person_dir.iterdir()):
             person_dir.rmdir()
 
+        exif_dt_map = {fn: unique_plans[fn].get("exif_datetime") for fn in unique_plans}
+        burst_groups, file_to_burst = _build_burst_groups(
+            raw_matches.get(pid, []),
+            set(exported_filenames),
+            metrics_cache,
+            exif_dt_map,
+        )
+        for me in exported_matches:
+            b_info = file_to_burst.get(me["filename"])
+            if b_info:
+                me["burst_group_id"] = b_info[0]
+                me["burst_size"] = b_info[1]
+                me["is_burst_best"] = b_info[2]
+
         people_results[pid] = {
             "person_id": pid,
             "person_name": person_name,
             "folder_path": str(person_dir) if exported_filenames else "",
             "matches": exported_matches,
             "exported_filenames": exported_filenames,
+            "burst_groups": burst_groups,
         }
 
     if event_folder.exists() and not any(event_folder.iterdir()):

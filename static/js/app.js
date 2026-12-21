@@ -26,6 +26,8 @@
     FA.renderEventList();
     FA.renderActiveEventForm();
     FA.renderPeople();
+    if (FA.renderPetSensitivityState) FA.renderPetSensitivityState();
+    if (FA.syncNewPetModelGate) FA.syncNewPetModelGate();
     await FA.loadResultsForActiveEvent();
   }
 
@@ -37,6 +39,8 @@
     FA.renderActiveEventForm();
     FA.renderPeople();
     FA.renderCacheStats();
+    if (FA.renderPetSensitivityState) FA.renderPetSensitivityState();
+    if (FA.syncNewPetModelGate) FA.syncNewPetModelGate();
     FA.renderResults();
     FA.updateDropLabel();
     FA.renderNewPetOwners();
@@ -85,6 +89,21 @@
       });
     });
 
+    const closeGuideModal = () => {
+      const m = $("guide-modal");
+      if (m) m.classList.add("hidden");
+      FA.syncScrollLock();
+    };
+    const openGuideModal = () => {
+      setDrawerOpen(false);
+      const m = $("guide-modal");
+      if (m) m.classList.remove("hidden");
+      FA.syncScrollLock();
+    };
+    if ($("btn-open-guide")) $("btn-open-guide").addEventListener("click", openGuideModal);
+    if ($("guide-modal-close")) $("guide-modal-close").addEventListener("click", closeGuideModal);
+    if ($("guide-modal-backdrop")) $("guide-modal-backdrop").addEventListener("click", closeGuideModal);
+
     $("btn-drawer-toggle").addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
     $("btn-hero-switch-event").addEventListener("click", () => {
       if (FA.createNewEventDirect) FA.createNewEventDirect();
@@ -123,6 +142,12 @@
         document.querySelectorAll(".info-tip-wrap.is-open").forEach((w) => w.classList.remove("is-open"));
         FA.closeSettingsModal();
         FA.closeAccessModal();
+        if (FA.closeBurstModal) FA.closeBurstModal();
+        const gm = $("guide-modal");
+        if (gm && !gm.classList.contains("hidden")) {
+          gm.classList.add("hidden");
+          FA.syncScrollLock();
+        }
         FA.closeLightbox();
         if (state.drawerOpen) setDrawerOpen(false);
         return;
@@ -133,13 +158,24 @@
         FA.stepLightbox(-1);
       } else if (e.key === "ArrowRight") {
         FA.stepLightbox(1);
+      } else if ((e.key === "f" || e.key === "F") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        FA.closeLightbox();
+      } else if ((e.key === "i" || e.key === "I") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (FA.toggleLightboxInfo) FA.toggleLightboxInfo();
       } else if (e.key === "z" || e.key === "Z") {
         if (!$("lightbox-zoom-face").classList.contains("hidden")) $("lightbox-zoom-face").click();
       } else if (e.key === "b" || e.key === "B") {
-        if (state.lightboxMode === "results" && !$("lightbox-toggle-box").classList.contains("hidden")) $("lightbox-toggle-box").click();
+        if (!$("lightbox-toggle-box").classList.contains("hidden")) $("lightbox-toggle-box").click();
+      } else if (e.key === "0" || e.key === "r" || e.key === "R") {
+        state.lightboxPanX = 0;
+        state.lightboxPanY = 0;
+        if (state.zoomLightboxFace && !$("lightbox-zoom-face").classList.contains("hidden")) {
+          $("lightbox-zoom-face").click();
+        }
       } else if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
         if (!$("lightbox-remove").classList.contains("hidden")) {
-          e.preventDefault();
           FA.handleLightboxRemove();
         }
       }
@@ -171,6 +207,8 @@
     updateModelStatus(status.model);
     if (status.models) {
       state.modelsStatus = status.models;
+      if (FA.renderPetSensitivityState) FA.renderPetSensitivityState();
+      if (FA.syncNewPetModelGate) FA.syncNewPetModelGate();
       if (status.models.active_download && status.models.active_download.task_id) {
         FA.attachModelDownloadStream(status.models.active_download.task_id);
       } else {
