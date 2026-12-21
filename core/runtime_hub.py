@@ -155,7 +155,7 @@ def get_runtime_catalog(os_name: str | None = None, arch: str | None = None) -> 
                 "package_bounds": {
                     "onnxruntime-gpu": ((1, 19, 0), (1, 25, 0)),
                 },
-                "estimated_mb": 1350.0,
+                "estimated_mb": 1725.0,
                 "prompt_eligible": False,  # Windows NVIDIA already has fast built-in DirectML
             },
         }
@@ -172,7 +172,7 @@ def get_runtime_catalog(os_name: str | None = None, arch: str | None = None) -> 
                 "package_bounds": {
                     "onnxruntime-gpu": ((1, 19, 0), (1, 25, 0)),
                 },
-                "estimated_mb": 1250.0,
+                "estimated_mb": 1830.0,
                 "prompt_eligible": True,
             },
             LINUX_ROCM_ID: {
@@ -183,8 +183,8 @@ def get_runtime_catalog(os_name: str | None = None, arch: str | None = None) -> 
                 "short_label": "ROCm",
                 "packages": ["onnxruntime-rocm"],
                 "index_url_env": "FOCAL_ROCM_INDEX_URL",
-                "default_index_url": "https://repo.radeon.com/rocm/manylinux/rocm-rel-6.2/",
-                "estimated_mb": 350.0,
+                "default_index_url": "https://repo.radeon.com/rocm/manylinux/rocm-rel-7.0.2/",
+                "estimated_mb": 196.0,
                 "prompt_eligible": True,
             },
             LINUX_OPENVINO_ID: {
@@ -258,7 +258,13 @@ def _recommend_packs_for_hw(hw: dict[str, Any], catalog: dict[str, dict[str, Any
     adapters_l = [str(a).lower() for a in (hw.get("gpu_adapters") or [])]
     active_gpu_l = str(hw.get("active_gpu_name") or "").lower()
     has_nvidia = any("nvidia" in a or "geforce" in a or "rtx" in a or "gtx" in a for a in adapters_l) or (
-        "nvidia" in active_gpu_l or "geforce" in active_gpu_l or "rtx" in active_gpu_l
+        "nvidia" in active_gpu_l or "geforce" in active_gpu_l or "rtx" in active_gpu_l or "gtx" in active_gpu_l
+    )
+    has_amd = any("amd" in a or "radeon" in a for a in adapters_l) or (
+        "amd" in active_gpu_l or "radeon" in active_gpu_l
+    )
+    has_intel_arc = any("intel" in a and "arc" in a for a in adapters_l) or (
+        "intel" in active_gpu_l and "arc" in active_gpu_l
     )
 
     if os_name == "Windows":
@@ -266,10 +272,15 @@ def _recommend_packs_for_hw(hw: dict[str, Any], catalog: dict[str, dict[str, Any
             return WIN_OPENVINO_ID, [WIN_OPENVINO_ID]
         if has_nvidia and WIN_CUDA12_ID in catalog:
             return None, [WIN_CUDA12_ID]
-        return None, list(catalog.keys())
+        if has_intel_arc and WIN_OPENVINO_ID in catalog:
+            return None, [WIN_OPENVINO_ID]
+        if has_amd:
+            # Built-in DirectML is already the native GPU backend for Windows AMD Radeon GPUs/APUs
+            return None, []
+        return None, ([WIN_OPENVINO_ID] if WIN_OPENVINO_ID in catalog else [])
 
     if os_name == "Linux":
-        has_rocm = any("rocm" in a or "amd" in a for a in adapters_l) and Path("/dev/kfd").exists()
+        has_rocm = has_amd and Path("/dev/kfd").exists()
         if has_nvidia and LINUX_CUDA12_ID in catalog:
             return LINUX_CUDA12_ID, [LINUX_CUDA12_ID]
         if has_rocm and LINUX_ROCM_ID in catalog:
@@ -277,7 +288,9 @@ def _recommend_packs_for_hw(hw: dict[str, Any], catalog: dict[str, dict[str, Any
         if hw.get("intel_igpu_only") or any("intel" in a for a in adapters_l):
             if LINUX_OPENVINO_ID in catalog:
                 return LINUX_OPENVINO_ID, [LINUX_OPENVINO_ID]
-        return None, list(catalog.keys())
+        if has_amd:
+            return None, []
+        return None, ([LINUX_OPENVINO_ID] if LINUX_OPENVINO_ID in catalog else [])
 
     return None, []
 

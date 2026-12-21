@@ -85,6 +85,7 @@ class FaceEngine:
         self._lock = threading.Lock()
         self._loading = False
         self._error: str | None = None
+        self._fallback_triggered = False
         self._hardware = detect_hardware_profile()
         self._active_provider: str = self._hardware["primary_provider"]
         self._active_label: str = self._hardware["primary_label"]
@@ -98,6 +99,7 @@ class FaceEngine:
         with self._lock:
             self._app = None
             self._error = None
+            self._fallback_triggered = False
 
     @property
     def hardware(self) -> dict[str, Any]:
@@ -206,7 +208,7 @@ class FaceEngine:
                 if "CPUExecutionProvider" not in candidates:
                     candidates.append("CPUExecutionProvider")
 
-                dummy = np.zeros((128, 128, 3), dtype=np.uint8)
+                dummy = np.zeros((self.det_size[1], self.det_size[0], 3), dtype=np.uint8)
                 last_exc: Exception | None = None
 
                 for idx, cand in enumerate(candidates):
@@ -411,7 +413,11 @@ class FaceEngine:
             face_align.norm_crop(bgr, landmark=kpss[i], image_size=rec_model.input_size[0])
             for i in range(bboxes.shape[0])
         ]
-        sequential_only = self._active_provider in ("CoreMLExecutionProvider", "DmlExecutionProvider")
+        sequential_only = self._active_provider in (
+            "CoreMLExecutionProvider",
+            "DmlExecutionProvider",
+            "OpenVINOExecutionProvider",
+        )
         try:
             if sequential_only or len(crops) == 1:
                 feats = [np.asarray(rec_model.get_feat([c])[0], dtype=np.float32).flatten() for c in crops]
@@ -429,14 +435,22 @@ class FaceEngine:
         return results
 
     def _run_with_cpu_fallback(self, app: Any, bgr: np.ndarray) -> list[Any]:
-        """Run app.get(bgr); if a GPU/NPU provider fails at runtime, hot-switch to CPU once."""
+        """Run app.get(bgr); if a GPU/NPU/OpenVINO provider fails at runtime, hot-switch to CPU once."""
+        if self._fallback_triggered and self._app is not None and app is not self._app:
+            return self._app.get(bgr)
         try:
             return app.get(bgr)
-        except Exception:
-            if self._active_provider == "CPUExecutionProvider":
+        except Exception as exc:
+            if self._active_provider == "CPUExecutionProvider" and (self._app is None or app is self._app):
                 raise
+            logger.warning(
+                "FaceEngine provider %s failed at runtime (%s); hot-switching to CPUExecutionProvider",
+                self._active_provider,
+                exc,
+            )
             with self._lock:
                 self._app = None
+                self._fallback_triggered = True
                 self._hardware = {**self._hardware, "providers": ["CPUExecutionProvider"]}
             cpu_app = self.ensure_loaded()
             return cpu_app.get(bgr)
@@ -444,10 +458,11 @@ class FaceEngine:
     def _extract_faces_from_bgr(self, app, bgr: np.ndarray | None) -> list[dict[str, Any]]:
         if bgr is None:
             return []
+        active_app = self._app if (self._fallback_triggered and self._app is not None) else app
         h, w = bgr.shape[:2]
         w_f = float(max(w, 1))
         h_f = float(max(h, 1))
-        faces = self._detect_and_embed(app, bgr)
+        faces = self._detect_and_embed(active_app, bgr)
         results: list[dict[str, Any]] = []
         for f in faces:
             emb = getattr(f, "normed_embedding", None)

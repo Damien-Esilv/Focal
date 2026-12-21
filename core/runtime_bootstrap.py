@@ -152,6 +152,17 @@ def register_native_lib_dirs(pack_dir: Path, rel_lib_dirs: list[str] | None = No
             ("openvino", "libs", "tbb12.dll"),
             ("openvino", "libs", "tbbbind_2_5.dll"),
             ("openvino", "libs", "openvino.dll"),
+            ("nvidia", "cublas", "bin", "cublasLt64_12.dll"),
+            ("nvidia", "cublas", "bin", "cublas64_12.dll"),
+            ("nvidia", "cufft", "bin", "cufft64_11.dll"),
+            ("nvidia", "cuda_runtime", "bin", "cudart64_12.dll"),
+            ("nvidia", "cudnn", "bin", "cudnn_engines_runtime_compiled64_9.dll"),
+            ("nvidia", "cudnn", "bin", "cudnn_engines_precompiled64_9.dll"),
+            ("nvidia", "cudnn", "bin", "cudnn_heuristic64_9.dll"),
+            ("nvidia", "cudnn", "bin", "cudnn_ops64_9.dll"),
+            ("nvidia", "cudnn", "bin", "cudnn_adv64_9.dll"),
+            ("nvidia", "cudnn", "bin", "cudnn_graph64_9.dll"),
+            ("nvidia", "cudnn", "bin", "cudnn64_9.dll"),
             ("onnxruntime", "capi", "onnxruntime_providers_shared.dll"),
         ):
             dll_path = root.joinpath(*rel_parts)
@@ -162,11 +173,40 @@ def register_native_lib_dirs(pack_dir: Path, rel_lib_dirs: list[str] | None = No
                     pass
     elif sys.platform.startswith("linux"):
         rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
-        for d in dirs:
-            # Skip onnxruntime/capi pybind extension; preload dependent vendor libs (tbb/openvino/cuda)
-            if d.name == "capi" and d.parent.name == "onnxruntime":
+        root = Path(pack_dir).resolve()
+        vendor_dirs = [d for d in dirs if not (d.name == "capi" and d.parent.name == "onnxruntime")]
+        if vendor_dirs:
+            cur_ld = os.environ.get("LD_LIBRARY_PATH", "")
+            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join([str(d) for d in vendor_dirs] + ([cur_ld] if cur_ld else []))
+
+        # For CUDA 12 packs, preload strictly the top-level libs in dependency order (cublasLt BEFORE cublas)
+        # and avoid eagerly loading 500 MB of cuDNN sub-engine .so files into RAM.
+        if (root / "nvidia").is_dir():
+            for rel_parts in (
+                ("nvidia", "cublas", "lib", "libcublasLt.so.12"),
+                ("nvidia", "cublas", "lib", "libcublas.so.12"),
+                ("nvidia", "cuda_nvrtc", "lib", "libnvrtc.so.12"),
+                ("nvidia", "curand", "lib", "libcurand.so.10"),
+                ("nvidia", "cufft", "lib", "libcufft.so.11"),
+                ("nvidia", "cuda_runtime", "lib", "libcudart.so.12"),
+                ("nvidia", "cudnn", "lib", "libcudnn.so.9"),
+            ):
+                so_path = root.joinpath(*rel_parts)
+                if so_path.is_file():
+                    try:
+                        _LOADED_CDLLS.append(ctypes.CDLL(str(so_path), mode=rtld_global))
+                    except OSError:
+                        pass
+
+        nvidia_root = root / "nvidia"
+        for d in vendor_dirs:
+            if nvidia_root.is_dir() and (d == nvidia_root or nvidia_root in d.parents):
                 continue
-            for so in sorted(d.glob("lib*.so*")):
+            sos = sorted(
+                d.glob("lib*.so*"),
+                key=lambda p: (0 if p.name.startswith("libtbb") else 1, p.name),
+            )
+            for so in sos:
                 if not so.is_file() or "pybind11" in so.name:
                     continue
                 try:
@@ -322,11 +362,14 @@ def bootstrap_active_runtime(runtime_dir: Path | None = None) -> dict[str, Any]:
         top_level_packages=manifest.get("top_level_packages"),
         lib_dirs=manifest.get("dll_dirs"),
     )
+    ov_dev = str(manifest.get("openvino_device") or "").strip()
+    if ov_dev == "AUTO":
+        ov_dev = ""
     return _reset_bootstrap_state(
         active_pack_id=pack_id,
         active_provider=str(manifest.get("provider") or ""),
         pack_dir=str(pack_dir),
-        openvino_device=str(manifest.get("openvino_device") or "") or None,
+        openvino_device=ov_dev or None,
         fallback_reason=None,
         boot_healthy=False,
     )
@@ -372,34 +415,68 @@ def run_runtime_probe(pack_dir: Path, provider: str) -> int:
             sys.stderr.write(f"Provider {provider!r} not available in pack (available={avail})\n")
             return 2
 
-        x_info = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 4])
-        y_info = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 4])
-        node = helper.make_node("Identity", ["X"], ["Y"])
-        graph = helper.make_graph([node], "focal_runtime_probe", [x_info], [y_info])
-        model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 13)])
+        x_info = helper.make_tensor_value_info("X", TensorProto.FLOAT, ["N", 3, 32, 32])
+        y_info = helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["N", 4, 30, 30])
+        w_vals = np.full((4, 3, 3, 3), 0.05, dtype=np.float32)
+        w_init = helper.make_tensor("W", TensorProto.FLOAT, [4, 3, 3, 3], w_vals.flatten().tolist())
+        conv_node = helper.make_node("Conv", ["X", "W"], ["C"], kernel_shape=[3, 3])
+        relu_node = helper.make_node("Relu", ["C"], ["Y"])
+        graph = helper.make_graph([conv_node, relu_node], "focal_runtime_probe", [x_info], [y_info], initializer=[w_init])
+        model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 11)])
+        probe_feed = {"X": np.ones((1, 3, 32, 32), dtype=np.float32)}
 
         so = ort.SessionOptions()
+        if provider == "OpenVINOExecutionProvider":
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        elif provider == "DmlExecutionProvider":
+            so.enable_mem_pattern = False
+            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         provs = [provider, "CPUExecutionProvider"] if provider != "CPUExecutionProvider" else ["CPUExecutionProvider"]
         with tempfile.TemporaryDirectory(prefix="focal-rt-probe-") as tmp_dir:
             if provider == "OpenVINOExecutionProvider":
                 env_dev = os.environ.get("FOCAL_OPENVINO_DEVICE", "").strip()
-                ov_devices = [env_dev] if env_dev else ["AUTO", "CPU"]
+                ov_devices = [env_dev] if env_dev else ["GPU", "CPU"]
                 last_err: str | None = None
                 last_rc = 1
                 for ov_dev in ov_devices:
                     try:
+                        ov_opts = [{"cache_dir": tmp_dir, "device_type": ov_dev}, {}]
                         sess = ort.InferenceSession(
                             model.SerializeToString(),
                             sess_options=so,
                             providers=provs,
-                            provider_options=[{"cache_dir": tmp_dir, "device_type": ov_dev}, {}],
+                            provider_options=ov_opts,
                         )
                         bound = list(sess.get_providers())
                         if not bound or bound[0] != provider:
                             last_err = f"Provider {provider!r} silently downgraded to {bound} (device_type={ov_dev})"
                             last_rc = 3
                             continue
-                        sess.run(None, {"X": np.ones((1, 4), dtype=np.float32)})
+                        sess.run(None, probe_feed)
+
+                        # When live models are already installed, also smoke-test ArcFace recognition
+                        if (
+                            os.environ.get("FOCAL_OFFLINE_TESTS") != "1"
+                            and os.environ.get("FOCAL_SKIP_MODEL_SMOKE_PROBE") != "1"
+                        ):
+                            try:
+                                from core import config as cfg
+
+                                rec_path = Path(cfg.BUFFALO_DIR) / "w600k_r50.onnx"
+                                if rec_path.is_file():
+                                    rec_sess = ort.InferenceSession(
+                                        str(rec_path),
+                                        sess_options=so,
+                                        providers=provs,
+                                        provider_options=ov_opts,
+                                    )
+                                    rec_in = rec_sess.get_inputs()[0].name
+                                    rec_sess.run(None, {rec_in: np.zeros((1, 3, 112, 112), dtype=np.float32)})
+                            except Exception as smoke_exc:
+                                last_err = f"Runtime model smoke test failed ({provider}, device_type={ov_dev}): {smoke_exc}"
+                                last_rc = 1
+                                continue
+
                         manifest_path = Path(pack_dir).resolve() / MANIFEST_FILE_NAME
                         if manifest_path.is_file():
                             try:
@@ -436,7 +513,7 @@ def run_runtime_probe(pack_dir: Path, provider: str) -> int:
             if provider != "CPUExecutionProvider" and (not bound or bound[0] != provider):
                 sys.stderr.write(f"Provider {provider!r} silently downgraded to {bound}\n")
                 return 3
-            sess.run(None, {"X": np.ones((1, 4), dtype=np.float32)})
+            sess.run(None, probe_feed)
         return 0
     except Exception as exc:
         sys.stderr.write(f"Runtime probe error ({provider}): {exc}\n")

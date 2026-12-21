@@ -877,3 +877,160 @@ def test_model_download_error_and_startup_cleanup_remove_partial_files(monkeypat
     assert stats["temp_files_removed"] >= 1
     assert not (cfg.BUFFALO_DIR / "det_10g.onnx").exists()
     assert complete_pet.is_file()
+
+
+def test_openvino_sequential_arcface_and_stale_app_hot_fallback(monkeypatch, tmp_path: Path):
+    import sys
+    import types
+    import numpy as np
+    from core.face_engine import FaceEngine
+
+    fake_align = types.ModuleType("insightface.utils.face_align")
+    fake_align.norm_crop = lambda bgr, landmark=None, image_size=112: np.zeros((image_size, image_size, 3), dtype=np.uint8)
+    monkeypatch.setitem(sys.modules, "insightface.utils.face_align", fake_align)
+
+    # 1. OpenVINO must run ArcFace sequentially (batch=1 per face) on multi-face photos
+    eng = FaceEngine()
+    eng._active_provider = "OpenVINOExecutionProvider"
+    batch_sizes: list[int] = []
+    bboxes2 = np.array([[10, 10, 50, 50, 0.99], [60, 10, 100, 50, 0.98]], dtype=np.float32)
+    kpss2 = np.zeros((2, 5, 2), dtype=np.float32)
+
+    class _OvDet:
+        def detect(self, _bgr, **_kw):
+            return bboxes2, kpss2
+
+    class _OvRec:
+        input_size = (112, 112)
+
+        def get_feat(self, crops):
+            batch_sizes.append(len(crops))
+            return np.ones((len(crops), 512), dtype=np.float32)
+
+    class _OvApp:
+        det_model = _OvDet()
+        models = {"recognition": _OvRec()}
+
+        def get(self, _bgr):
+            return []
+
+    faces = eng._detect_and_embed(_OvApp(), np.zeros((128, 128, 3), dtype=np.uint8))
+    assert len(faces) == 2
+    assert batch_sizes == [1, 1]
+
+    # 2. Stale-app hot-fallback: if a caller (e.g. pipeline.py) keeps passing the old failing OpenVINO app
+    #    on Photo #2 and #3 after Photo #1 hot-switched to CPU, subsequent photos must NOT crash!
+    eng2 = FaceEngine()
+    eng2._active_provider = "OpenVINOExecutionProvider"
+    cpu_calls = {"count": 0}
+
+    class _BrokenOvApp:
+        def get(self, _bgr):
+            raise RuntimeError("Simulated OpenVINO runtime error")
+
+    class _HealthyCpuApp:
+        def get(self, _bgr):
+            cpu_calls["count"] += 1
+            f = types.SimpleNamespace(
+                bbox=np.array([10, 10, 50, 50], dtype=np.float32),
+                det_score=0.95,
+                normed_embedding=np.ones(512, dtype=np.float32) / np.sqrt(512.0),
+                kps=None,
+            )
+            return [f]
+
+    stale_app = _BrokenOvApp()
+    healthy_cpu = _HealthyCpuApp()
+    eng2._app = stale_app
+
+    def _fake_ensure_loaded():
+        eng2._active_provider = "CPUExecutionProvider"
+        eng2._app = healthy_cpu
+        return healthy_cpu
+
+    monkeypatch.setattr(eng2, "ensure_loaded", _fake_ensure_loaded)
+    bgr = np.zeros((128, 128, 3), dtype=np.uint8)
+    for _ in range(3):
+        out = eng2._extract_faces_from_bgr(stale_app, bgr)
+        assert len(out) == 1
+    assert cpu_calls["count"] == 3
+    assert eng2._active_provider == "CPUExecutionProvider"
+
+
+def test_pet_engine_int8_detector_cpu_routing_and_static_batch_reid_guard(monkeypatch, tmp_path: Path):
+    import types
+    import numpy as np
+    import onnxruntime as ort
+    from core.model_hub import PET_DETECTOR_ID, PET_REID_BASE_ID
+    from core.pet_engine import PetEngine
+
+    # 1. INT8 pet_detector avoids PCIe GPU ping-pong on CUDA/DirectML while FP32 pet_reid stays on GPU
+    pe = PetEngine()
+    pe._hardware = {
+        "os_name": "Windows",
+        "arch": "x86_64",
+        "cpu_cores": 16,
+        "physical_cores": 8,
+        "cpu_intra_threads": 8,
+        "gpu_class": "discrete_gpu",
+        "active_gpu_name": "NVIDIA GeForce RTX 4070",
+        "dml_device_id": 0,
+        "providers": ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"],
+        "primary_provider": "CUDAExecutionProvider",
+        "primary_label": "NVIDIA CUDA",
+    }
+
+    seen_providers: dict[str, list[str]] = {}
+
+    class _FakeOrtSess:
+        def __init__(self, model_path, **kwargs):
+            key = "det" if Path(model_path).name == "det.onnx" else "reid"
+            seen_providers[key] = list(kwargs.get("providers") or [])
+            self._provs = seen_providers[key]
+
+        def get_inputs(self):
+            return [types.SimpleNamespace(name="input", shape=[1, 3, 224, 224])]
+
+        def get_providers(self):
+            return self._provs
+
+        def run(self, _out, feed):
+            arr = next(iter(feed.values()))
+            return [np.zeros((arr.shape[0], 512), dtype=np.float32)]
+
+    monkeypatch.setattr(ort, "InferenceSession", _FakeOrtSess)
+    _d_sess, d_prov = pe._create_session(tmp_path / "det.onnx", PET_DETECTOR_ID, (1, 3, 640, 640))
+    _r_sess, r_prov = pe._create_session(tmp_path / "reid.onnx", PET_REID_BASE_ID, (1, 3, 224, 224))
+    assert d_prov == "CPUExecutionProvider"
+    assert seen_providers["det"] == ["CPUExecutionProvider"]
+    assert r_prov == "CUDAExecutionProvider"
+    assert seen_providers["reid"][0] == "CUDAExecutionProvider"
+
+    # 2. Static batch-1 Re-ID model on CUDA runs sequentially when 2 pets are detected
+    reid_batch_sizes: list[int] = []
+
+    class _FakeDetSess:
+        def get_inputs(self):
+            return [types.SimpleNamespace(name="images", shape=[1, 3, 640, 640])]
+
+        def run(self, _out, _feed):
+            # Post-NMS (1, 2, 6): 2 animals with conf > 0.38
+            return [np.array([[[10, 10, 120, 120, 0.9, 0], [200, 200, 320, 320, 0.85, 0]]], dtype=np.float32)]
+
+    class _StaticBatch1ReidSess:
+        def get_inputs(self):
+            return [types.SimpleNamespace(name="input", shape=[1, 3, 224, 224])]
+
+        def run(self, _out, feed):
+            b = next(iter(feed.values())).shape[0]
+            reid_batch_sizes.append(b)
+            assert b == 1
+            return [np.ones((1, 512), dtype=np.float32)]
+
+    pe._det_sess = _FakeDetSess()
+    pe._reid_sess = _StaticBatch1ReidSess()
+    pe._loaded_variant = pe._variant
+    pe._active_provider = "CUDAExecutionProvider"
+    pets = pe.extract_pets_from_bgr(np.zeros((480, 640, 3), dtype=np.uint8))
+    assert len(pets) == 2
+    assert reid_batch_sizes == [1, 1]

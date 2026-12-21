@@ -229,6 +229,7 @@ def classify_windows_adapters(adapters: list[dict[str, Any]]) -> dict[str, Any]:
     intel_igpus: list[dict[str, Any]] = []
 
     amd_discrete_tokens = ("radeon rx", " rx ", "radeon pro", "firepro", "radeon vii", "radeon r9", "radeon r7")
+    amd_igpu_tokens = ("vega", "radeon(tm) graphics", "radeon graphics", "660m", "680m", "740m", "760m", "780m", "880m", "890m")
 
     for ad in hw_adapters:
         nl = ad["name"].lower()
@@ -243,7 +244,8 @@ def classify_windows_adapters(adapters: list[dict[str, Any]]) -> dict[str, Any]:
         if is_nvidia:
             discrete.append((vram, 3, ad))
         elif is_amd:
-            if vram >= 1024 or any(tok in nl for tok in amd_discrete_tokens):
+            is_known_amd_igpu = any(tok in nl for tok in amd_igpu_tokens)
+            if any(tok in nl for tok in amd_discrete_tokens) or (vram >= 1024 and not is_known_amd_igpu):
                 discrete.append((vram, 2, ad))
             else:
                 amd_igpus.append(ad)
@@ -548,6 +550,19 @@ def get_provider_priority(os_name: str, arch: str, *, intel_igpu_only: bool = Fa
     return order
 
 
+def _resolve_concrete_openvino_device() -> str:
+    """Resolve a concrete OpenVINO device ('GPU' if exposed by OpenVINO, else 'CPU'), avoiding bare 'AUTO'."""
+    try:
+        from openvino import Core
+
+        avail = [str(d) for d in Core().available_devices]
+        if any(d == "GPU" or d.startswith("GPU.") for d in avail):
+            return "GPU"
+    except Exception:
+        pass
+    return "CPU"
+
+
 def get_provider_options(
     provider_name: str,
     cache_root: Path | None = None,
@@ -582,12 +597,16 @@ def get_provider_options(
     if provider_name == "OpenVINOExecutionProvider":
         ov_cache = base_cache / "openvino"
         ov_cache.mkdir(parents=True, exist_ok=True)
-        from core.runtime_bootstrap import get_bootstrap_state
+        raw_ov_dev = os.environ.get("FOCAL_OPENVINO_DEVICE", "").strip()
+        if not raw_ov_dev:
+            from core.runtime_bootstrap import get_bootstrap_state
 
-        default_ov_device = str(get_bootstrap_state().get("openvino_device") or "AUTO")
+            raw_ov_dev = str(get_bootstrap_state().get("openvino_device") or "").strip()
+        if not raw_ov_dev or raw_ov_dev == "AUTO":
+            raw_ov_dev = _resolve_concrete_openvino_device()
         return {
             "cache_dir": str(ov_cache),
-            "device_type": os.environ.get("FOCAL_OPENVINO_DEVICE", default_ov_device),
+            "device_type": raw_ov_dev,
         }
     if provider_name == "DmlExecutionProvider":
         dev_id = int((hw_profile or {}).get("dml_device_id", 0))
@@ -600,7 +619,12 @@ def build_session_options(provider_name: str, hw_profile: dict[str, Any]) -> Any
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    if provider_name == "OpenVINOExecutionProvider":
+        # OpenVINO EP performs its own graph fusion; ORT_ENABLE_ALL injects com.microsoft
+        # FusedConv/NhwcConv contrib ops & synthetic initializers that break OpenVINO compilation.
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    else:
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
     if provider_name == "DmlExecutionProvider":
         # DirectML requires mem_pattern disabled and sequential execution

@@ -685,7 +685,8 @@ def test_windows_dll_preloading_and_openvino_auto_cpu_fallback(monkeypatch, tmp_
     rb.register_native_lib_dirs(pack_dir)
     assert loaded_paths == ["tbb12.dll", "openvino.dll", "onnxruntime_providers_shared.dll"]
 
-    # 2. Verify OpenVINO probe defaults to AUTO (never AUTO:GPU,CPU), falls back to CPU, and persists manifest
+    # 2. Verify OpenVINO probe tries concrete ["GPU", "CPU"] (never bare "AUTO" or "AUTO:GPU,CPU"),
+    #    uses ORT_DISABLE_ALL, falls back to CPU, and persists manifest
     monkeypatch.delenv("FOCAL_OPENVINO_DEVICE", raising=False)
     (pack_dir / rb.MANIFEST_FILE_NAME).write_text(
         json.dumps({"pack_id": "win_openvino", "provider": "OpenVINOExecutionProvider", "python_abi": rb.current_python_abi()}),
@@ -693,13 +694,17 @@ def test_windows_dll_preloading_and_openvino_auto_cpu_fallback(monkeypatch, tmp_
     )
 
     seen_devices: list[str] = []
+    seen_opt_levels: list[object] = []
 
     class _FallbackSess:
         def __init__(self, _model_bytes, **kwargs):
             dev = kwargs["provider_options"][0]["device_type"]
             seen_devices.append(dev)
-            if dev == "AUTO":
-                raise RuntimeError("Simulated GPU OpenCL failure under AUTO")
+            so = kwargs.get("sess_options")
+            if so is not None:
+                seen_opt_levels.append(so.graph_optimization_level)
+            if dev == "GPU":
+                raise RuntimeError("Simulated GPU OpenCL unavailable on Gen11 Ice Lake")
 
         def get_providers(self):
             return ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
@@ -715,19 +720,30 @@ def test_windows_dll_preloading_and_openvino_auto_cpu_fallback(monkeypatch, tmp_
         monkeypatch.setattr(ort, "InferenceSession", _FallbackSess)
         rc = rb.run_runtime_probe(pack_dir, "OpenVINOExecutionProvider")
         assert rc == 0
-        assert seen_devices == ["AUTO", "CPU"]
+        assert seen_devices == ["GPU", "CPU"]
+        assert seen_opt_levels and all(lvl == ort.GraphOptimizationLevel.ORT_DISABLE_ALL for lvl in seen_opt_levels)
 
         man = json.loads((pack_dir / rb.MANIFEST_FILE_NAME).read_text(encoding="utf-8"))
         assert man["openvino_device"] == "CPU"
 
-        # 3. Verify get_provider_options uses persisted openvino_device (and defaults to AUTO, never AUTO:GPU,CPU)
+        # 3. Verify build_session_options sets ORT_DISABLE_ALL for OpenVINO (ORT_ENABLE_ALL for CPU)
+        ov_so = hw_mod.build_session_options("OpenVINOExecutionProvider", {"cpu_intra_threads": 4})
+        assert ov_so.graph_optimization_level == ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        cpu_so = hw_mod.build_session_options("CPUExecutionProvider", {"cpu_intra_threads": 4})
+        assert cpu_so.graph_optimization_level == ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+        # 4. Verify get_provider_options normalizes unset & legacy "AUTO" to concrete device (never bare "AUTO")
         rb._reset_bootstrap_state()
         default_opts = hw_mod.get_provider_options("OpenVINOExecutionProvider", cache_root=tmp_path)
-        assert default_opts["device_type"] == "AUTO"
+        assert default_opts["device_type"] in ("CPU", "GPU")
 
-        rb._reset_bootstrap_state(openvino_device="CPU")
-        persisted_opts = hw_mod.get_provider_options("OpenVINOExecutionProvider", cache_root=tmp_path)
-        assert persisted_opts["device_type"] == "CPU"
+        rb._reset_bootstrap_state(openvino_device="AUTO")
+        legacy_auto_opts = hw_mod.get_provider_options("OpenVINOExecutionProvider", cache_root=tmp_path)
+        assert legacy_auto_opts["device_type"] in ("CPU", "GPU")
+
+        rb._reset_bootstrap_state(openvino_device="GPU")
+        gpu_opts = hw_mod.get_provider_options("OpenVINOExecutionProvider", cache_root=tmp_path)
+        assert gpu_opts["device_type"] == "GPU"
     finally:
         sys.meta_path[:] = orig_meta
         sys.path[:] = orig_path
@@ -795,3 +811,88 @@ def test_runtime_prompt_button_parity_and_scrollable_error_toast_css():
     assert "white-space: pre-line;" in results_css
     assert "overflow-y: auto;" in results_css
     assert ".toast-body::-webkit-scrollbar" in results_css
+
+
+def test_rocm_flat_index_post_release_cuda_linux_order_and_vendor_pack_filtering(monkeypatch, tmp_path: Path):
+    import ctypes
+    import os
+    import sys
+    from core import hardware as hw_mod
+    from core import runtime_bootstrap as rb
+    from core import runtime_hub as rh
+    from core import wheel_resolver as wr
+
+    # 1. PEP 440 .post3 parsing & bounds check
+    assert wr._parse_ver_tuple("1.22.2.post3") == (1, 22, 2, 3)
+    assert wr._parse_ver_tuple("1.22.2rc1") is None
+    assert wr._within_bounds((1, 22, 2, 3), ((1, 19, 0), (1, 25, 0))) is True
+    assert wr._within_bounds((1, 25, 0), ((1, 19, 0), (1, 25, 0))) is False
+
+    # 2. Flat --find-links HTML index fallback (AMD repo.radeon.com returns 404 on /onnxruntime-rocm/)
+    flat_html = '<a href="onnxruntime_rocm-1.22.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl">whl</a>'
+
+    class _Resp:
+        def __init__(self, status: int, text: str = "") -> None:
+            self.status_code = status
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    def _fake_get(url: str, timeout: int = 25):
+        if url.endswith("/onnxruntime-rocm/"):
+            return _Resp(404)
+        return _Resp(200, text=flat_html)
+
+    chosen = wr.resolve_pypi_package_wheel(
+        "onnxruntime-rocm",
+        py_abi="cp312",
+        os_name="Linux",
+        arch="x86_64",
+        version_bounds=((1, 19, 0), (1, 25, 0)),
+        index_url="https://repo.radeon.com/rocm/manylinux/rocm-rel-7.0.2/",
+        http_get=_fake_get,
+    )
+    assert chosen["filename"] == "onnxruntime_rocm-1.22.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+
+    # 3. Linux CUDA 12 preloads libcublasLt.so.12 BEFORE libcublas.so.12 and skips 500MB cuDNN sub-engines
+    lin_pack = tmp_path / "linux_cuda12"
+    (lin_pack / "nvidia" / "cublas" / "lib").mkdir(parents=True)
+    (lin_pack / "nvidia" / "cudnn" / "lib").mkdir(parents=True)
+    for rel in (
+        "nvidia/cublas/lib/libcublas.so.12",
+        "nvidia/cublas/lib/libcublasLt.so.12",
+        "nvidia/cudnn/lib/libcudnn.so.9",
+        "nvidia/cudnn/lib/libcudnn_engines_precompiled.so.9",
+    ):
+        (lin_pack / rel).write_bytes(b"\x7fELF")
+
+    loaded_sos: list[str] = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", lambda p, *a, **kw: loaded_sos.append(Path(p).name) or object())
+    monkeypatch.setenv("LD_LIBRARY_PATH", "")
+    rb.register_native_lib_dirs(lin_pack)
+    assert loaded_sos == ["libcublasLt.so.12", "libcublas.so.12", "libcudnn.so.9"]
+    assert "libcudnn_engines_precompiled.so.9" not in loaded_sos
+
+    # 4. Vendor pack filtering: Windows AMD Radeon RX/APU gets [] (never NVIDIA CUDA 12); Intel Arc gets [win_openvino]
+    win_cat = rh.get_runtime_catalog("Windows", "x86_64")
+    assert rh._recommend_packs_for_hw(
+        {"os_name": "Windows", "gpu_adapters": ["AMD Radeon RX 7800 XT"], "active_gpu_name": "AMD Radeon RX 7800 XT", "intel_igpu_only": False},
+        win_cat,
+    ) == (None, [])
+    assert rh._recommend_packs_for_hw(
+        {"os_name": "Windows", "gpu_adapters": ["Intel(R) Arc(TM) A770 Graphics"], "active_gpu_name": "Intel(R) Arc(TM) A770 Graphics", "intel_igpu_only": False},
+        win_cat,
+    ) == (None, [rh.WIN_OPENVINO_ID])
+
+    # 5. AMD Ryzen APU with 2 GB BIOS UMA classifies as amd_igpu while discrete Radeon RX classifies as discrete_gpu
+    apu_info = hw_mod.classify_windows_adapters(
+        [{"index": 0, "name": "AMD Radeon(TM) 780M Graphics", "vendor_id": 0x1002, "vram_mb": 2048, "is_software": False}]
+    )
+    assert apu_info["gpu_class"] == "amd_igpu"
+    rx_info = hw_mod.classify_windows_adapters(
+        [{"index": 0, "name": "AMD Radeon RX 7800 XT", "vendor_id": 0x1002, "vram_mb": 16384, "is_software": False}]
+    )
+    assert rx_info["gpu_class"] == "discrete_gpu"

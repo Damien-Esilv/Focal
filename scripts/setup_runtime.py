@@ -282,6 +282,7 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
         candidates.append(
             {
                 "packages": ["onnxruntime-rocm>=1.19.0"],
+                "extra_pip_args": ["--find-links", "https://repo.radeon.com/rocm/manylinux/rocm-rel-7.0.2/"],
                 "optional_extra_packages": [],
                 "provider": "ROCMExecutionProvider",
                 "label": "AMD ROCm",
@@ -402,6 +403,8 @@ def probe_ort_provider(provider: str) -> bool:
         "graph = helper.make_graph([node], 'probe', [X], [Y])\n"
         "model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid('', 13)])\n"
         "so = ort.SessionOptions()\n"
+        "if target == 'OpenVINOExecutionProvider':\n"
+        "    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL\n"
         "if target == 'DmlExecutionProvider':\n"
         "    so.enable_mem_pattern = False\n"
         "    so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL\n"
@@ -426,11 +429,12 @@ def install_best_runtime(*, cpu_only: bool = False) -> str:
         provider = cand["provider"]
         pkgs = cand["packages"]
         extra_pkgs = cand.get("optional_extra_packages") or []
+        extra_pip_args = cand.get("extra_pip_args") or []
 
         print(f"[Focal] Configuring AI runtime: {label} ({', '.join(pkgs)})...")
         _uninstall_conflicting_ort()
         try:
-            _pip(["install", *pkgs])
+            _pip(["install", *extra_pip_args, *pkgs])
         except subprocess.CalledProcessError:
             print(f"[Focal] Package install failed for {label}, trying next option...")
             continue

@@ -314,6 +314,14 @@ class PetEngine:
         if "CPUExecutionProvider" not in candidates:
             candidates.append("CPUExecutionProvider")
 
+        # MegaDetector v6 INT8 uses 145 ConvInteger + 126 DynamicQuantizeLinear ops (CPU-only in ORT on
+        # DirectML/CUDA/ROCm/OpenVINO). Avoid 290x PCIe CPU<->GPU partitioning copies by running INT8
+        # detection on CoreML (unified memory) or CPU VNNI/AVX2, while FP32 Pet Re-ID uses the full GPU.
+        if cache_tag == PET_DETECTOR_ID:
+            candidates = [p for p in candidates if p in ("CoreMLExecutionProvider", "CPUExecutionProvider")] or [
+                "CPUExecutionProvider"
+            ]
+
         # Honor cached DirectML-vs-CPU benchmark decision on non-discrete GPUs (matches FaceEngine)
         if (
             "DmlExecutionProvider" in candidates
@@ -415,6 +423,24 @@ class PetEngine:
         """Detect animals in `bgr`, compute 512-d Pet Re-ID embeddings + 24-d HSV collar signatures."""
         if bgr is None or bgr.size == 0:
             return []
+        try:
+            return self._extract_pets_from_bgr_once(bgr)
+        except Exception as exc:
+            if self._active_provider == "CPUExecutionProvider":
+                raise
+            logger.warning(
+                "PetEngine provider %s failed at runtime (%s); hot-switching to CPUExecutionProvider",
+                self._active_provider,
+                exc,
+            )
+            with self._lock:
+                self._det_sess = None
+                self._reid_sess = None
+                self._loaded_variant = None
+                self._hardware = {**self._hardware, "providers": ["CPUExecutionProvider"]}
+            return self._extract_pets_from_bgr_once(bgr)
+
+    def _extract_pets_from_bgr_once(self, bgr: np.ndarray) -> list[dict[str, Any]]:
         det_sess, reid_sess = self.ensure_loaded()
 
         img_h, img_w = bgr.shape[:2]
@@ -441,8 +467,15 @@ class PetEngine:
             collar_hists.append(chist)
             collar_strengths.append(cstr)
 
-        reid_inp_name = reid_sess.get_inputs()[0].name
-        if self._active_provider in ("CoreMLExecutionProvider", "DmlExecutionProvider") or len(reid_tensors) == 1:
+        reid_inp = reid_sess.get_inputs()[0]
+        reid_inp_name = reid_inp.name
+        reid_shape = getattr(reid_inp, "shape", None) or ()
+        fixed_batch_one = bool(len(reid_shape) >= 1 and isinstance(reid_shape[0], int) and reid_shape[0] == 1)
+        if (
+            fixed_batch_one
+            or self._active_provider in ("CoreMLExecutionProvider", "DmlExecutionProvider", "OpenVINOExecutionProvider")
+            or len(reid_tensors) == 1
+        ):
             embs_list = [
                 np.asarray(reid_sess.run(None, {reid_inp_name: t})[0][0], dtype=np.float32)
                 for t in reid_tensors
@@ -450,7 +483,14 @@ class PetEngine:
             embs = np.stack(embs_list, axis=0)
         else:
             batch = np.concatenate(reid_tensors, axis=0)
-            embs = np.asarray(reid_sess.run(None, {reid_inp_name: batch})[0], dtype=np.float32)
+            try:
+                embs = np.asarray(reid_sess.run(None, {reid_inp_name: batch})[0], dtype=np.float32)
+            except Exception:
+                embs_list = [
+                    np.asarray(reid_sess.run(None, {reid_inp_name: t})[0][0], dtype=np.float32)
+                    for t in reid_tensors
+                ]
+                embs = np.stack(embs_list, axis=0)
 
         norms = np.linalg.norm(embs, axis=1, keepdims=True)
         norms = np.where(norms > 1e-8, norms, 1.0)
