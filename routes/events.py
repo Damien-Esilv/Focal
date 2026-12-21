@@ -17,7 +17,7 @@ import requests
 from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 
-from core.config import ALL_MEDIA_EXTS, CACHE_DIR, IMAGE_EXTS
+from core.config import ALL_MEDIA_EXTS, CACHE_DIR
 from core.geo_exif import geocode_place, scan_camera_models
 from core.media_loader import inspect_zip_images
 from core.pipeline import pipeline

@@ -53,7 +53,6 @@ from routes.shared import (
     AddToDbPayload,
     ApplyTagsPayload,
     render_cluster_avatar_cached,
-    render_face_crop,
     render_full_jpeg,
     render_jpeg_thumbnail,
     resolve_event_photo_path,

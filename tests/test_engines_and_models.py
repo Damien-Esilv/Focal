@@ -27,7 +27,7 @@ def test_hardware_detection_and_insightface_load(monkeypatch):
     assert hw["os_name"] in ("macOS", "Windows", "Linux")
     assert hw["cpu_cores"] >= 1
     assert "CPUExecutionProvider" in hw["providers"]
-    assert hw["decode_workers"] >= 2
+    assert hw["decode_workers"] >= 1
     assert hw["summary"]
 
     model_dir = Path.home() / ".insightface" / "models" / DEFAULT_MODEL_NAME

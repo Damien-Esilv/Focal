@@ -12,7 +12,6 @@ from typing import Any, Callable
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
 
 logger = logging.getLogger("focal")
 

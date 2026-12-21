@@ -30,7 +30,6 @@ from core.pipeline import backfill_entity_references
 from core.storage import (
     add_person_photo_record,
     create_person,
-    delete_person,
     get_app_settings,
     get_person,
     get_person_dir,
