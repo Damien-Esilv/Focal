@@ -330,6 +330,12 @@ def run_runtime_probe(pack_dir: Path, provider: str) -> int:
     Isolated subprocess probe verifying that `pack_dir` loads cleanly, exposes `provider`,
     binds an InferenceSession to `provider` (no silent CPU downgrade), and executes inference.
     """
+    if sys.platform == "win32":
+        try:
+            # Suppress blocking Windows modal DLL/crash popups (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX)
+            ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)  # type: ignore[attr-defined]
+        except Exception:
+            pass
     try:
         activate_runtime_pack_dir(pack_dir)
         import numpy as np

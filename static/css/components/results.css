@@ -1234,12 +1234,17 @@
 /* Dismissible Toast layout with signature rolling-shutter wipe buttons */
 .toast.is-dismissible {
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 0.7rem;
-  max-width: min(580px, calc(100vw - 32px));
 }
 .toast-body {
+  min-width: 0;
+  flex: 1 1 auto;
   line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 160px;
+  overflow-y: auto;
 }
 .toast-action-btn {
   flex-shrink: 0;
@@ -1544,7 +1549,11 @@
   border-radius: var(--radius-md);
   font-size: 0.875rem;
   font-weight: 500;
-  max-width: 390px;
+  max-width: min(440px, calc(100vw - 32px));
+  box-sizing: border-box;
+}
+.toast.is-dismissible {
+  max-width: min(540px, calc(100vw - 32px));
 }
 .toast.error { background: var(--color-accent); }
 .toast.is-loading {

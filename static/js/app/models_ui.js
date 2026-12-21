@@ -26,6 +26,8 @@
       return;
     }
     widget.classList.remove("hidden");
+    const kickerEl = $("model-dl-kicker");
+    if (kickerEl) kickerEl.textContent = t("model_dl_kicker");
     const titleEl = $("model-dl-title");
     const pctEl = $("model-dl-overall-text");
     const overallTrack = $("model-dl-overall-track");

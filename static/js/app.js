@@ -208,6 +208,7 @@
     updateModelStatus(status.model);
     if (status && status.runtime) {
       state.runtimeStatus = status.runtime;
+      if (FA.syncGuideHardwareTip) FA.syncGuideHardwareTip();
       if (FA.renderUpdateWidget) FA.renderUpdateWidget();
       if (status.runtime.active_download && status.runtime.active_download.task_id && FA.attachRuntimeDownloadStream) {
         FA.attachRuntimeDownloadStream(status.runtime.active_download.task_id);

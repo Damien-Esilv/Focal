@@ -34,6 +34,8 @@ NVIDIA_CUDA12_WHEELS = (
     "nvidia-cudnn-cu12",
     "nvidia-cublas-cu12",
     "nvidia-cufft-cu12",
+    "nvidia-cuda-nvrtc-cu12",
+    "nvidia-curand-cu12",
 )
 
 # InsightFace dependencies excluding `onnxruntime` and GUI `opencv-python`
@@ -233,7 +235,7 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
         if targets.get("has_nvidia") and arch == "x86_64":
             candidates.append(
                 {
-                    "packages": ["onnxruntime-gpu>=1.19.0"],
+                    "packages": ["onnxruntime-gpu>=1.19.0,<1.25.0"],
                     "optional_extra_packages": list(NVIDIA_CUDA12_WHEELS),
                     "provider": "CUDAExecutionProvider",
                     "label": "NVIDIA CUDA",
@@ -242,8 +244,8 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
         if targets.get("has_intel") and not targets.get("has_nvidia") and arch == "x86_64":
             candidates.append(
                 {
-                    "packages": ["onnxruntime-openvino>=1.19.0"],
-                    "optional_extra_packages": ["openvino"],
+                    "packages": ["onnxruntime-openvino==1.24.1"],
+                    "optional_extra_packages": ["openvino==2025.4.1", "openvino-telemetry>=2023.2.1"],
                     "provider": "OpenVINOExecutionProvider",
                     "label": "Intel OpenVINO (Windows Intel CPU/iGPU)",
                 }
@@ -270,7 +272,7 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
     if targets.get("has_nvidia"):
         candidates.append(
             {
-                "packages": ["onnxruntime-gpu>=1.19.0"],
+                "packages": ["onnxruntime-gpu>=1.19.0,<1.25.0"],
                 "optional_extra_packages": list(NVIDIA_CUDA12_WHEELS) if arch == "x86_64" else [],
                 "provider": "CUDAExecutionProvider",
                 "label": "NVIDIA CUDA",
@@ -288,8 +290,8 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
     if targets.get("has_intel") and arch == "x86_64":
         candidates.append(
             {
-                "packages": ["onnxruntime-openvino>=1.19.0"],
-                "optional_extra_packages": ["openvino"],
+                "packages": ["onnxruntime-openvino==1.24.1"],
+                "optional_extra_packages": [],
                 "provider": "OpenVINOExecutionProvider",
                 "label": "Intel OpenVINO",
             }

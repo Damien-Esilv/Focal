@@ -36,14 +36,18 @@ def _parse_ver_tuple(ver_str: str) -> tuple[int, ...] | None:
 
 def _version_bounds_for_package(pkg_name: str, numpy_major: int) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
     low = pkg_name.lower()
+    if low == "onnxruntime-openvino":
+        return ((1, 19, 0), (1, 25, 0))
+    if low == "onnxruntime-gpu":
+        # Pin to CUDA 12 series (< 1.25.0); 1.25+/1.32+ switched to CUDA 13
+        return ((1, 19, 0), (1, 25, 0))
     if low.startswith("onnxruntime"):
         if numpy_major < 2:
-            return ((1, 19, 0), (1, 24, 0))
+            return ((1, 19, 0), (1, 25, 0))
         return ((1, 19, 0), (9, 0, 0))
     if low == "openvino":
-        if numpy_major < 2:
-            return ((2024, 4, 0), (2026, 0, 0))
-        return ((2024, 4, 0), (2099, 0, 0))
+        # Match onnxruntime-openvino 1.24.1 C++ ABI (OpenVINO 2025.4.x; 2026.x breaks C++ ABI)
+        return ((2025, 4, 0), (2025, 5, 0))
     return None
 
 

@@ -115,30 +115,30 @@ def test_runtime_catalog_os_filtering_and_prompt_eligibility(tmp_path: Path, mon
 def test_pypi_wheel_resolver_sha256_and_zipslip_guard(tmp_path: Path):
     from core import runtime_hub as rh
 
-    # Mock PyPI JSON with a newer 1.24.0 release (blocked on numpy<2) and a valid 1.23.2 release
+    # Mock PyPI JSON with a newer 1.25.0 release (blocked by <1.25.0 bound) and a valid 1.24.1 release
     fake_pypi = {
         "releases": {
-            "1.24.0": [
+            "1.25.0": [
                 {
-                    "filename": "onnxruntime_openvino-1.24.0-cp312-cp312-win_amd64.whl",
+                    "filename": "onnxruntime_openvino-1.25.0-cp312-cp312-win_amd64.whl",
                     "packagetype": "bdist_wheel",
-                    "url": "https://files.example/ort-1.24.0.whl",
+                    "url": "https://files.example/ort-1.25.0.whl",
                     "digests": {"sha256": "aaa"},
                     "size": 1000,
                 }
             ],
-            "1.23.2": [
+            "1.24.1": [
                 {
-                    "filename": "onnxruntime_openvino-1.23.2-cp312-cp312-manylinux_2_28_x86_64.whl",
+                    "filename": "onnxruntime_openvino-1.24.1-cp312-cp312-manylinux_2_28_x86_64.whl",
                     "packagetype": "bdist_wheel",
-                    "url": "https://files.example/ort-1.23.2-linux.whl",
+                    "url": "https://files.example/ort-1.24.1-linux.whl",
                     "digests": {"sha256": "bbb"},
                     "size": 2000,
                 },
                 {
-                    "filename": "onnxruntime_openvino-1.23.2-cp312-cp312-win_amd64.whl",
+                    "filename": "onnxruntime_openvino-1.24.1-cp312-cp312-win_amd64.whl",
                     "packagetype": "bdist_wheel",
-                    "url": "https://files.example/ort-1.23.2-win.whl",
+                    "url": "https://files.example/ort-1.24.1-win.whl",
                     "digests": {"sha256": "ccc"},
                     "size": 3000,
                 },
@@ -166,7 +166,7 @@ def test_pypi_wheel_resolver_sha256_and_zipslip_guard(tmp_path: Path):
         version_bounds=bounds,
         http_get=lambda _u, timeout=25: FakeResp(fake_pypi),
     )
-    assert chosen_win["filename"] == "onnxruntime_openvino-1.23.2-cp312-cp312-win_amd64.whl"
+    assert chosen_win["filename"] == "onnxruntime_openvino-1.24.1-cp312-cp312-win_amd64.whl"
     assert chosen_win["sha256"] == "ccc"
 
     chosen_lin = rh.resolve_pypi_package_wheel(
@@ -177,7 +177,7 @@ def test_pypi_wheel_resolver_sha256_and_zipslip_guard(tmp_path: Path):
         version_bounds=bounds,
         http_get=lambda _u, timeout=25: FakeResp(fake_pypi),
     )
-    assert chosen_lin["filename"] == "onnxruntime_openvino-1.23.2-cp312-cp312-manylinux_2_28_x86_64.whl"
+    assert chosen_lin["filename"] == "onnxruntime_openvino-1.24.1-cp312-cp312-manylinux_2_28_x86_64.whl"
 
     # PEP 503 simple HTML index resolution (ROCm)
     html_index = (
@@ -347,10 +347,18 @@ def test_runtime_api_download_probe_lifecycle_and_cleanup(tmp_path: Path, monkey
     assert d0["show_prompt"] is True
     assert d0["recommended_pack_id"] == rh.WIN_OPENVINO_ID
 
-    # POST /api/runtimes/scan marks scan completed -> header prompt disappears permanently
+    # POST /api/runtimes/scan keeps show_prompt=True while the recommended pack is NOT installed yet (persistent!)
     r_scan = client.post("/api/runtimes/scan", json={"mark_completed": True})
     assert r_scan.status_code == 200
-    assert r_scan.json()["show_prompt"] is False
+    assert r_scan.json()["show_prompt"] is True
+
+    # Explicitly dismissing hides the prompt until reset
+    r_dis = client.post("/api/runtimes/prompt-state", json={"dismissed": True})
+    assert r_dis.status_code == 200
+    assert r_dis.json()["show_prompt"] is False
+    r_undis = client.post("/api/runtimes/prompt-state", json={"dismissed": False})
+    assert r_undis.status_code == 200
+    assert r_undis.json()["show_prompt"] is True
 
     # Prepare a fake wheel served via mocked resolver + downloader
     whl_path, whl_sha = _make_fake_wheel(
@@ -401,6 +409,8 @@ def test_runtime_api_download_probe_lifecycle_and_cleanup(tmp_path: Path, monkey
     assert rh.runtime_manager.get_task(tid_fail).status == "error"
     assert not (rdir / rh.WIN_OPENVINO_ID).exists()
     assert not (rdir / rb.ACTIVE_FILE_NAME).exists()
+    # Prompt MUST stay persistent after a failed download so user can retry easily
+    assert client.get("/api/runtimes").json()["show_prompt"] is True
 
     # Case 2: Probe success installs atomically, writes .complete, and auto-activates in active.json
     monkeypatch.setattr(rh, "probe_staged_pack", lambda _dir, _prov: (True, ""))
@@ -417,6 +427,8 @@ def test_runtime_api_download_probe_lifecycle_and_cleanup(tmp_path: Path, monkey
     assert snap_ok["activated"] is True
     assert (rdir / rh.WIN_OPENVINO_ID / rb.COMPLETE_MARKER).is_file()
     assert (rdir / rb.ACTIVE_FILE_NAME).is_file()
+    # Once installed & activated, the top-bar prompt disappears automatically
+    assert client.get("/api/runtimes").json()["show_prompt"] is False
 
     # Reset to built-in removes active.json
     r_reset = client.post("/api/runtimes/reset")
@@ -516,3 +528,103 @@ def test_runtime_probe_uses_compatible_onnx_ir_version(tmp_path: Path, monkeypat
                     f"{py_file.relative_to(project_root)} calls make_model(...) without explicit ir_version="
                 )
     assert checked_calls >= 2
+
+
+def test_runtime_abi_version_pairing_and_error_cleanup():
+    from core import runtime_hub as rh
+
+    win_cat = rh.get_runtime_catalog("Windows", "x86_64")
+    win_ov = win_cat[rh.WIN_OPENVINO_ID]
+    assert "onnxruntime-openvino" in win_ov["packages"]
+    assert "openvino" in win_ov["packages"]
+    assert "openvino-telemetry" in win_ov["packages"]
+
+    # Verify openvino 2026.5.1 is rejected in favor of ABI-matched 2025.4.1
+    fake_ov_pypi = {
+        "releases": {
+            "2026.5.1": [
+                {
+                    "filename": "openvino-2026.5.1-cp312-cp312-win_amd64.whl",
+                    "packagetype": "bdist_wheel",
+                    "url": "https://files.example/ov-2026.whl",
+                    "digests": {"sha256": "bad"},
+                    "size": 90000000,
+                }
+            ],
+            "2025.4.1": [
+                {
+                    "filename": "openvino-2025.4.1-20426-cp312-cp312-win_amd64.whl",
+                    "packagetype": "bdist_wheel",
+                    "url": "https://files.example/ov-2025.4.1.whl",
+                    "digests": {"sha256": "good"},
+                    "size": 40000000,
+                }
+            ],
+        }
+    }
+
+    class _FakeResp:
+        def __init__(self, data):
+            self._data = data
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._data
+
+    chosen_ov = rh.resolve_pypi_package_wheel(
+        "openvino",
+        py_abi="cp312",
+        os_name="Windows",
+        arch="x86_64",
+        version_bounds=win_ov["package_bounds"]["openvino"],
+        http_get=lambda _u, timeout=25: _FakeResp(fake_ov_pypi),
+    )
+    assert chosen_ov["version"] == "2025.4.1"
+
+    # Linux OpenVINO must NOT download redundant openvino wheel (already bundled inside onnxruntime-openvino)
+    lin_cat = rh.get_runtime_catalog("Linux", "x86_64")
+    assert lin_cat[rh.LINUX_OPENVINO_ID]["packages"] == ["onnxruntime-openvino"]
+
+    # CUDA 12 pack must reject CUDA 13 onnxruntime-gpu 1.32.0 and pick 1.24.4
+    fake_gpu_pypi = {
+        "releases": {
+            "1.32.0": [
+                {
+                    "filename": "onnxruntime_gpu-1.32.0-cp312-cp312-win_amd64.whl",
+                    "packagetype": "bdist_wheel",
+                    "url": "https://files.example/ort-gpu-1.32.0.whl",
+                    "digests": {"sha256": "cu13"},
+                    "size": 200000000,
+                }
+            ],
+            "1.24.4": [
+                {
+                    "filename": "onnxruntime_gpu-1.24.4-cp312-cp312-win_amd64.whl",
+                    "packagetype": "bdist_wheel",
+                    "url": "https://files.example/ort-gpu-1.24.4.whl",
+                    "digests": {"sha256": "cu12"},
+                    "size": 197000000,
+                }
+            ],
+        }
+    }
+    chosen_gpu = rh.resolve_pypi_package_wheel(
+        "onnxruntime-gpu",
+        py_abi="cp312",
+        os_name="Windows",
+        arch="x86_64",
+        version_bounds=win_cat[rh.WIN_CUDA12_ID]["package_bounds"]["onnxruntime-gpu"],
+        http_get=lambda _u, timeout=25: _FakeResp(fake_gpu_pypi),
+    )
+    assert chosen_gpu["version"] == "1.24.4"
+    assert "nvidia-cuda-nvrtc-cu12" in win_cat[rh.WIN_CUDA12_ID]["packages"]
+    assert "nvidia-curand-cu12" in win_cat[rh.WIN_CUDA12_ID]["packages"]
+
+    # Probe error sanitizer strips ANSI color codes & truncates huge stderr cleanly
+    noisy = "\x1b[1;31m2026-12-21 ERROR:\x1b[0m " + ("X" * 400)
+    cleaned = rh._clean_probe_error(noisy, max_len=120)
+    assert "\x1b" not in cleaned
+    assert len(cleaned) <= 120
+    assert cleaned.endswith("…")

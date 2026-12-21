@@ -24,16 +24,39 @@ fn find_free_port() -> u16 {
         .unwrap_or(8765)
 }
 
-fn wait_for_server(port: u16, timeout: Duration) -> bool {
+enum ServerWaitOutcome {
+    Ready,
+    ExitedEarly,
+    TimedOut,
+}
+
+fn wait_for_server(app: &tauri::AppHandle, port: u16, timeout: Duration) -> ServerWaitOutcome {
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let start = Instant::now();
+    let mut notified_slow = false;
     while start.elapsed() < timeout {
         if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
-            return true;
+            return ServerWaitOutcome::Ready;
         }
-        std::thread::sleep(Duration::from_millis(80));
+        if !notified_slow && start.elapsed() >= Duration::from_secs(10) {
+            notified_slow = true;
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.eval("window.__focalSplashSlow && window.__focalSplashSlow();");
+            }
+        }
+        if let Some(state) = app.try_state::<SidecarState>() {
+            if let Ok(mut guard) = state.0.lock() {
+                if let Some(child) = guard.as_mut() {
+                    if let Ok(Some(_status)) = child.try_wait() {
+                        *guard = None;
+                        return ServerWaitOutcome::ExitedEarly;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    false
+    ServerWaitOutcome::TimedOut
 }
 
 fn resolve_server_binary(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -113,10 +136,9 @@ fn terminate_sidecar(app: &tauri::AppHandle) {
     }
 }
 
-fn spawn_sidecar_and_navigate(app: &tauri::AppHandle) -> Result<(), String> {
+fn spawn_sidecar_process(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
     terminate_sidecar(app);
     let bin = resolve_server_binary(app)?;
-    let port = find_free_port();
 
     let mut cmd = Command::new(&bin);
     cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--headless"])
@@ -148,13 +170,47 @@ fn spawn_sidecar_and_navigate(app: &tauri::AppHandle) -> Result<(), String> {
             *guard = Some(child);
         }
     }
+    Ok(())
+}
+
+fn spawn_sidecar_and_navigate(app: &tauri::AppHandle) -> Result<(), String> {
+    let port = find_free_port();
+    spawn_sidecar_process(app, port)?;
 
     let handle = app.clone();
     std::thread::spawn(move || {
-        if wait_for_server(port, Duration::from_secs(25)) {
-            if let Some(win) = handle.get_webview_window("main") {
-                if let Ok(url) = format!("http://127.0.0.1:{port}").parse() {
-                    let _ = win.navigate(url);
+        // Allow up to 90s on cold Windows Defender post-update scans; auto-retry once on premature exit
+        match wait_for_server(&handle, port, Duration::from_secs(90)) {
+            ServerWaitOutcome::Ready => {
+                if let Some(win) = handle.get_webview_window("main") {
+                    if let Ok(url) = format!("http://127.0.0.1:{port}").parse() {
+                        let _ = win.navigate(url);
+                    }
+                }
+            }
+            ServerWaitOutcome::ExitedEarly => {
+                std::thread::sleep(Duration::from_millis(600));
+                let retry_port = find_free_port();
+                if spawn_sidecar_process(&handle, retry_port).is_ok()
+                    && matches!(
+                        wait_for_server(&handle, retry_port, Duration::from_secs(60)),
+                        ServerWaitOutcome::Ready
+                    )
+                {
+                    if let Some(win) = handle.get_webview_window("main") {
+                        if let Ok(url) = format!("http://127.0.0.1:{retry_port}").parse() {
+                            let _ = win.navigate(url);
+                        }
+                    }
+                    return;
+                }
+                if let Some(win) = handle.get_webview_window("main") {
+                    let _ = win.eval("window.__focalSplashError && window.__focalSplashError();");
+                }
+            }
+            ServerWaitOutcome::TimedOut => {
+                if let Some(win) = handle.get_webview_window("main") {
+                    let _ = win.eval("window.__focalSplashError && window.__focalSplashError();");
                 }
             }
         }

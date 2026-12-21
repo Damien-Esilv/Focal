@@ -77,6 +77,8 @@
       return;
     }
     widget.classList.remove("hidden");
+    const kickerEl = $("model-dl-kicker");
+    if (kickerEl) kickerEl.textContent = t("runtime_dl_kicker");
     const titleEl = $("model-dl-title");
     const pctEl = $("model-dl-overall-text");
     const overallTrack = $("model-dl-overall-track");
@@ -155,9 +157,18 @@
     };
   }
 
+  function syncGuideHardwareTip() {
+    const tipEl = $("guide-tip-hardware");
+    if (!tipEl) return;
+    const osName = state.runtimeStatus && state.runtimeStatus.os_name;
+    const show = Boolean(osName && osName !== "macOS");
+    tipEl.classList.toggle("hidden", !show);
+  }
+
   async function refreshRuntimeStatus() {
     try {
       state.runtimeStatus = await api("/api/runtimes");
+      syncGuideHardwareTip();
       if (!$("settings-modal").classList.contains("hidden")) renderRuntimeSection();
       if (FA.renderUpdateWidget) FA.renderUpdateWidget();
       return state.runtimeStatus;
@@ -346,6 +357,7 @@
   }
 
   function renderRuntimeSection() {
+    syncGuideHardwareTip();
     const data = state.runtimeStatus;
     const summaryEl = $("settings-runtime-summary");
     const listEl = $("settings-runtimes-list");
@@ -434,6 +446,7 @@
   Object.assign(FA, {
     refreshRuntimeStatus,
     renderRuntimeSection,
+    syncGuideHardwareTip,
     scanHardwareRuntime,
     attachRuntimeDownloadStream,
     dismissRuntimePrompt,

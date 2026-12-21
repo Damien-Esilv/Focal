@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import requests
+
+logger = logging.getLogger("focal")
 
 from core.hardware import detect_hardware_profile, provider_label
 from core.runtime_bootstrap import (
@@ -48,7 +52,20 @@ _NVIDIA_CU12_PKGS = [
     "nvidia-cudnn-cu12",
     "nvidia-cublas-cu12",
     "nvidia-cufft-cu12",
+    "nvidia-cuda-nvrtc-cu12",
+    "nvidia-curand-cu12",
 ]
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _clean_probe_error(raw: str, max_len: int = 220) -> str:
+    """Strip ANSI escape codes and collapse noisy stderr into a concise user-facing message."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", str(raw or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned or "provider unavailable"
 
 
 def get_runtime_catalog(os_name: str | None = None, arch: str | None = None) -> dict[str, dict[str, Any]]:
@@ -69,8 +86,13 @@ def get_runtime_catalog(os_name: str | None = None, arch: str | None = None) -> 
                 "arch": "x86_64",
                 "provider": "OpenVINOExecutionProvider",
                 "short_label": "OpenVINO",
-                "packages": ["onnxruntime-openvino", "openvino"],
-                "estimated_mb": 165.0,
+                "packages": ["onnxruntime-openvino", "openvino", "openvino-telemetry"],
+                "package_bounds": {
+                    "onnxruntime-openvino": ((1, 24, 0), (1, 25, 0)),
+                    "openvino": ((2025, 4, 0), (2025, 5, 0)),
+                    "openvino-telemetry": ((2023, 2, 0), (2099, 0, 0)),
+                },
+                "estimated_mb": 55.0,
                 "prompt_eligible": True,
             },
             WIN_CUDA12_ID: {
@@ -80,6 +102,9 @@ def get_runtime_catalog(os_name: str | None = None, arch: str | None = None) -> 
                 "provider": "CUDAExecutionProvider",
                 "short_label": "CUDA 12",
                 "packages": list(_NVIDIA_CU12_PKGS),
+                "package_bounds": {
+                    "onnxruntime-gpu": ((1, 19, 0), (1, 25, 0)),
+                },
                 "estimated_mb": 1350.0,
                 "prompt_eligible": False,  # Windows NVIDIA already has fast built-in DirectML
             },
@@ -94,6 +119,9 @@ def get_runtime_catalog(os_name: str | None = None, arch: str | None = None) -> 
                 "provider": "CUDAExecutionProvider",
                 "short_label": "CUDA 12",
                 "packages": list(_NVIDIA_CU12_PKGS),
+                "package_bounds": {
+                    "onnxruntime-gpu": ((1, 19, 0), (1, 25, 0)),
+                },
                 "estimated_mb": 1250.0,
                 "prompt_eligible": True,
             },
@@ -115,8 +143,12 @@ def get_runtime_catalog(os_name: str | None = None, arch: str | None = None) -> 
                 "arch": "x86_64",
                 "provider": "OpenVINOExecutionProvider",
                 "short_label": "OpenVINO",
-                "packages": ["onnxruntime-openvino", "openvino"],
-                "estimated_mb": 160.0,
+                # Linux onnxruntime-openvino wheel already bundles libopenvino natively
+                "packages": ["onnxruntime-openvino"],
+                "package_bounds": {
+                    "onnxruntime-openvino": ((1, 24, 0), (1, 25, 0)),
+                },
+                "estimated_mb": 85.0,
                 "prompt_eligible": True,
             },
         }
@@ -378,7 +410,6 @@ class RuntimePackManager:
             rec_pack
             and rec_pack["prompt_eligible"]
             and not already_optimal
-            and not st.get("runtime_scan_completed", False)
             and not st.get("runtime_prompt_dismissed", False)
         )
 
@@ -499,17 +530,19 @@ class RuntimePackManager:
                 if spec.get("index_url_env")
                 else None
             )
+            pkg_bounds_map = spec.get("package_bounds") or {}
             resolved: list[dict[str, Any]] = []
             for pkg in spec["packages"]:
                 if task.cancel_event.is_set():
                     raise InterruptedError("Téléchargement annulé.")
+                bounds = pkg_bounds_map.get(pkg) or _version_bounds_for_package(pkg, np_major)
                 resolved.append(
                     resolve_pypi_package_wheel(
                         pkg,
                         py_abi=py_abi,
                         os_name=hw["os_name"],
                         arch=hw["arch"],
-                        version_bounds=_version_bounds_for_package(pkg, np_major),
+                        version_bounds=bounds,
                         index_url=index_url,
                     )
                 )
@@ -557,7 +590,8 @@ class RuntimePackManager:
             task.update(stage="probing", percent=96.0)
             ok, probe_msg = probe_staged_pack(site_dir, spec["provider"])
             if not ok:
-                raise RuntimeError(f"Hardware probe failed for {spec['short_label']}: {probe_msg or 'provider unavailable'}")
+                logger.warning("Runtime probe failed for %s: %s", pack_id, probe_msg)
+                raise RuntimeError(f"Hardware probe failed for {spec['short_label']}: {_clean_probe_error(probe_msg)}")
 
             final_dir = rdir / pack_id
             if final_dir.exists():

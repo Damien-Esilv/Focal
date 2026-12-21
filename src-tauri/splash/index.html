@@ -59,7 +59,7 @@
       animation: cloudBL 22s ease-in-out infinite;
     }
 
-    /* Wandering Glowing Red Loader Orb (blended cleanly without dimming nebulae) */
+    /* Wandering Glowing Red Loader Orb (organic Lissajous/multi-sine motion driven via rAF) */
     .red-orb {
       position: fixed;
       top: 50%;
@@ -75,8 +75,22 @@
       background: radial-gradient(circle, rgba(255, 44, 23, 0.56) 0%, rgba(255, 59, 40, 0.22) 42%, transparent 72%);
       filter: blur(42px);
       will-change: transform;
-      animation: orbWander 9s ease-in-out infinite;
     }
+    .retry-btn {
+      display: none;
+      margin-top: 0.25rem;
+      padding: 0.52rem 1.25rem;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 44, 23, 0.72);
+      background: #FF2C17;
+      color: #FDFFEE;
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.16s ease, opacity 0.16s ease;
+    }
+    .retry-btn:hover { opacity: 0.92; transform: translateY(-1px); }
+    .retry-btn.visible { display: inline-flex; align-items: center; justify-content: center; }
 
     .splash {
       position: relative;
@@ -127,13 +141,6 @@
       0%, 100% { transform: translate3d(-10%, 10%, 0) scale(1) rotate(0deg); }
       50% { transform: translate3d(2%, -2%, 0) scale(1.14) rotate(-14deg); }
     }
-    @keyframes orbWander {
-      0%   { transform: translate3d(-170px, -65px, 0) scale(0.95); }
-      25%  { transform: translate3d(150px, -95px, 0) scale(1.15); }
-      50%  { transform: translate3d(190px, 85px, 0) scale(0.92); }
-      75%  { transform: translate3d(-140px, 100px, 0) scale(1.12); }
-      100% { transform: translate3d(-170px, -65px, 0) scale(0.95); }
-    }
     @keyframes pulse {
       0%, 100% { transform: scale(1); opacity: 1; }
       50% { transform: scale(1.38); opacity: 0.45; }
@@ -158,13 +165,68 @@
       <span class="dot"></span>
       <span id="splash-status">Lancement du serveur…</span>
     </div>
+    <button id="splash-retry-btn" class="retry-btn" type="button">Réessayer</button>
   </div>
   <script>
     (() => {
+      const lang = (navigator.language || "en").toLowerCase();
+      const isFr = lang.startsWith("fr");
       const statusEl = document.getElementById("splash-status");
+      const retryBtn = document.getElementById("splash-retry-btn");
       if (statusEl) {
-        const lang = (navigator.language || "en").toLowerCase();
-        statusEl.textContent = lang.startsWith("fr") ? "Lancement du serveur…" : "Starting server…";
+        statusEl.textContent = isFr ? "Lancement du serveur…" : "Starting server…";
+      }
+      if (retryBtn) {
+        retryBtn.textContent = isFr ? "Relancer le serveur" : "Retry server";
+        retryBtn.addEventListener("click", () => {
+          retryBtn.classList.remove("visible");
+          if (statusEl) statusEl.textContent = isFr ? "Relance du serveur…" : "Restarting server…";
+          if (window.__TAURI__ && window.__TAURI__.core) {
+            window.__TAURI__.core.invoke("restart_local_server").catch(() => {});
+          }
+        });
+      }
+      window.__focalSplashSlow = () => {
+        if (statusEl) {
+          statusEl.textContent = isFr
+            ? "Vérification système après mise à jour…"
+            : "Finalizing first launch after update…";
+        }
+      };
+      window.__focalSplashError = () => {
+        if (statusEl) {
+          statusEl.textContent = isFr
+            ? "Le serveur met trop de temps à démarrer."
+            : "Server took too long to start.";
+        }
+        if (retryBtn) retryBtn.classList.add("visible");
+      };
+
+      // Organic pseudo-random wandering trajectory for the glowing red orb (non-rectangular)
+      const orbEl = document.querySelector(".red-orb");
+      const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const p1 = Math.random() * Math.PI * 2;
+      const p2 = Math.random() * Math.PI * 2;
+      const p3 = Math.random() * Math.PI * 2;
+      const p4 = Math.random() * Math.PI * 2;
+      const p5 = Math.random() * Math.PI * 2;
+      const orbStart = performance.now();
+      const updateOrb = (now) => {
+        if (!orbEl || reducedMotion) return;
+        const t = (now - orbStart) * 0.001;
+        const rx = Math.min(window.innerWidth * 0.24, 240);
+        const ry = Math.min(window.innerHeight * 0.22, 165);
+        const nx = 0.62 * Math.sin(t * 0.43 + p1) + 0.38 * Math.cos(t * 0.71 + p2);
+        const ny = 0.58 * Math.cos(t * 0.37 + p3) + 0.42 * Math.sin(t * 0.83 + p4);
+        const sc = 1.0 + 0.14 * Math.sin(t * 0.53 + p5);
+        orbEl.style.transform = `translate3d(${(nx * rx).toFixed(1)}px, ${(ny * ry).toFixed(1)}px, 0) scale(${sc.toFixed(3)})`;
+      };
+      if (orbEl && !reducedMotion) {
+        const orbTick = (now) => {
+          updateOrb(now);
+          requestAnimationFrame(orbTick);
+        };
+        requestAnimationFrame(orbTick);
       }
 
       const canvas = document.getElementById("nebula-canvas");
