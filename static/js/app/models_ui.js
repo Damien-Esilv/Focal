@@ -309,8 +309,49 @@
     return card;
   }
 
+  function shortenGpuName(name) {
+    let clean = String(name || "").trim();
+    clean = clean
+      .replace(/^NVIDIA\s+GeForce\s+/i, "")
+      .replace(/^NVIDIA\s+/i, "")
+      .replace(/^AMD\s+Radeon(?:\(TM\))?\s+/i, "Radeon ")
+      .replace(/^Intel\(R\)\s+/i, "Intel ")
+      .replace(/\s+Laptop\s+GPU$/i, "")
+      .trim();
+    if (clean.length > 26) {
+      clean = `${clean.slice(0, 25).trim()}…`;
+    }
+    return clean;
+  }
+
+  function renderHardwareBadge() {
+    const el = $("settings-hw-badge");
+    const st = state.lastModelStatus;
+    if (!el || !st) {
+      if (el) el.classList.add("hidden");
+      return;
+    }
+    const hw = st.hardware || {};
+    const prov = st.active_provider || "";
+    const label = st.active_label || hw.primary_label || "";
+    if (prov === "CPUExecutionProvider") {
+      el.textContent = t("settings_hw_cpu", { cores: hw.physical_cores || hw.cpu_cores || 1 });
+    } else if (hw.gpu_name) {
+      el.textContent = t("settings_hw_gpu", { provider: label, gpu: shortenGpuName(hw.gpu_name) });
+    } else if (label) {
+      el.textContent = t("settings_hw_provider", { provider: label });
+    } else {
+      el.classList.add("hidden");
+      return;
+    }
+    el.title = hw.summary || label;
+    el.classList.remove("hidden");
+  }
+
   function renderSettingsModal() {
     renderCachedEventsSection();
+    renderHardwareBadge();
+    if (FA.renderRuntimeSection) FA.renderRuntimeSection();
 
     const data = state.modelsStatus;
     const container = $("settings-models-list");
@@ -374,11 +415,24 @@
     if (modalAuto && step3Auto) modalAuto.checked = step3Auto.checked;
     $("settings-modal").classList.remove("hidden");
     syncScrollLock();
-    await refreshModelsStatus();
+    const [, status] = await Promise.all([
+      refreshModelsStatus(),
+      api("/api/status").catch(() => null),
+      FA.refreshRuntimeStatus ? FA.refreshRuntimeStatus() : Promise.resolve(null),
+    ]);
+    if (status && status.model && FA.updateModelStatus) {
+      FA.updateModelStatus(status.model);
+      renderHardwareBadge();
+    }
     if (opts && opts.scrollTo === "pet") {
       requestAnimationFrame(() => {
         const petEl = document.querySelector('#settings-models-list [data-model-group="pet"]');
         if (petEl) petEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    } else if (opts && opts.scrollTo === "hardware") {
+      requestAnimationFrame(() => {
+        const hwEl = $("settings-hardware-section");
+        if (hwEl) hwEl.scrollIntoView({ behavior: "smooth", block: "start" });
       });
     }
   }
@@ -417,6 +471,10 @@
     $("setting-auto-clear-cache").addEventListener("change", () => setAutoClearCacheSetting($("setting-auto-clear-cache").checked));
     $("modal-auto-clear-cache").addEventListener("change", () => setAutoClearCacheSetting($("modal-auto-clear-cache").checked));
     $("btn-cancel-model-dl").addEventListener("click", async () => {
+      if (state.activeRuntimeDlTask && state.activeRuntimeDlTask.status === "running" && state.activeRuntimeDlTask.task_id) {
+        await api(`/api/runtimes/download/${state.activeRuntimeDlTask.task_id}/cancel`, { method: "POST" }).catch(() => {});
+        return;
+      }
       if (state.activeModelDlTask && state.activeModelDlTask.task_id) {
         await api(`/api/models/download/${state.activeModelDlTask.task_id}/cancel`, { method: "POST" }).catch(() => {});
       }

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Focal"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 GITHUB_REPO = "Damien-Esilv/Focal"
 DEFAULT_PORT = 8765
 DEFAULT_THRESHOLD = 0.42
@@ -47,6 +47,9 @@ PEOPLE_DIR = DATA_DIR / "people"
 CACHE_DIR = DATA_DIR / "cache"
 MODELS_DIR = Path(
     os.environ.get("FOCAL_MODELS_DIR") or str(DATA_DIR / "models")
+).expanduser().resolve()
+RUNTIME_DIR = Path(
+    os.environ.get("FOCAL_RUNTIME_DIR") or str(DATA_DIR / "runtime")
 ).expanduser().resolve()
 INSIGHTFACE_ROOT = Path(
     os.environ.get("FOCAL_INSIGHTFACE_DIR") or str(MODELS_DIR / "insightface")

@@ -1,12 +1,15 @@
 """Cross-platform ONNX animal detection (MegaDetector v6) + individual Pet Re-ID + HSV collar signature."""
 from __future__ import annotations
 
+import logging
 import threading
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
+
+logger = logging.getLogger("focal")
 
 from core.config import CACHE_DIR, DEFAULT_PET_REID_VARIANT
 from core.face_engine import (
@@ -16,9 +19,11 @@ from core.face_engine import (
     save_person_ref_embeddings,
 )
 from core.hardware import (
+    build_benchmark_fingerprint,
     build_session_options,
     detect_hardware_profile,
     get_provider_options,
+    load_cached_dml_benchmark,
     provider_label,
 )
 from core.model_hub import (
@@ -277,6 +282,10 @@ class PetEngine:
     def is_loaded(self) -> bool:
         return self._det_sess is not None and self._reid_sess is not None and self._loaded_variant == self._variant
 
+    @property
+    def active_provider(self) -> str:
+        return self._active_provider
+
     def unload(self) -> None:
         with self._lock:
             self._det_sess = None
@@ -305,6 +314,14 @@ class PetEngine:
         if "CPUExecutionProvider" not in candidates:
             candidates.append("CPUExecutionProvider")
 
+        # Honor cached DirectML-vs-CPU benchmark decision on non-discrete GPUs (matches FaceEngine)
+        if (
+            "DmlExecutionProvider" in candidates
+            and self._hardware.get("gpu_class") != "discrete_gpu"
+            and load_cached_dml_benchmark(build_benchmark_fingerprint(self._hardware)) == "CPUExecutionProvider"
+        ):
+            candidates = ["CPUExecutionProvider"] + [p for p in candidates if p != "CPUExecutionProvider"]
+
         last_exc: Exception | None = None
         for idx, cand in enumerate(candidates):
             cand_provs = [cand, "CPUExecutionProvider"] if cand != "CPUExecutionProvider" else ["CPUExecutionProvider"]
@@ -315,7 +332,7 @@ class PetEngine:
             cache_root = CACHE_DIR / "_ort_cache" / cache_tag
             prov_opts = []
             for p in cand_provs:
-                opt = get_provider_options(p, cache_root=cache_root)
+                opt = get_provider_options(p, cache_root=cache_root, hw_profile=self._hardware)
                 if p == "CoreMLExecutionProvider":
                     sub_cache = cache_root / "coreml"
                     sub_cache.mkdir(parents=True, exist_ok=True)
@@ -380,6 +397,13 @@ class PetEngine:
                 chosen = reid_prov if reid_prov != "CPUExecutionProvider" else det_prov
                 self._active_provider = chosen
                 self._active_label = provider_label(chosen)
+                logger.info(
+                    "PetEngine ready: provider=%s (%s), variant=%s, dml_device_id=%s",
+                    self._active_provider,
+                    self._active_label,
+                    self._variant,
+                    self._hardware.get("dml_device_id", 0),
+                )
                 return self._det_sess, self._reid_sess
             except Exception as exc:
                 self._error = str(exc)
@@ -418,7 +442,7 @@ class PetEngine:
             collar_strengths.append(cstr)
 
         reid_inp_name = reid_sess.get_inputs()[0].name
-        if self._active_provider == "CoreMLExecutionProvider" or len(reid_tensors) == 1:
+        if self._active_provider in ("CoreMLExecutionProvider", "DmlExecutionProvider") or len(reid_tensors) == 1:
             embs_list = [
                 np.asarray(reid_sess.run(None, {reid_inp_name: t})[0][0], dtype=np.float32)
                 for t in reid_tensors

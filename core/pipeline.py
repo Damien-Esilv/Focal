@@ -188,10 +188,27 @@ def index_event_media(
         if include_pets:
             pet_engine.ensure_loaded(variant=pet_variant)
 
-        workers = max(1, int(engine.hardware.get("decode_workers", 4)))
-        # Bounded producer-consumer queue: workers push decoded full-res images as soon as ready
-        # (eliminates head-of-line blocking on large RAW/HEIC/40MP files while capping peak RAM).
-        queue_cap = max(2, min(4, workers))
+        # Tune decode prefetch concurrency against the ACTUAL bound provider(s) so CPU inference
+        # on 4-core laptops (e.g. Intel i7-1065G7) never suffers thread oversubscription.
+        phys_cores = max(1, int(engine.hardware.get("physical_cores", 4)))
+        active_providers: list[str] = []
+        if include_humans:
+            active_providers.append(engine.active_provider)
+        if include_pets:
+            active_providers.append(pet_engine.active_provider)
+        is_cpu_inference = bool(active_providers) and all(p == "CPUExecutionProvider" for p in active_providers)
+        prev_cv2_threads: int | None = None
+        if is_cpu_inference:
+            workers = 1 if phys_cores <= 4 else 2
+            queue_cap = 2
+            try:
+                prev_cv2_threads = cv2.getNumThreads()
+                cv2.setNumThreads(1)
+            except Exception:
+                prev_cv2_threads = None
+        else:
+            workers = max(2, min(6, int(engine.hardware.get("decode_workers", 4))))
+            queue_cap = max(2, min(4, workers))
         decoded_q: queue.Queue[tuple[Path, bool, bool, np.ndarray | None] | None] = queue.Queue(maxsize=queue_cap)
         stop_producers = threading.Event()
         work_iter = iter(work_items)
@@ -281,6 +298,11 @@ def index_event_media(
         finally:
             stop_producers.set()
             watcher.join(timeout=2.0)
+            if prev_cv2_threads is not None:
+                try:
+                    cv2.setNumThreads(prev_cv2_threads)
+                except Exception:
+                    pass
 
     if not (cancel_event and cancel_event.is_set()):
         if include_humans:

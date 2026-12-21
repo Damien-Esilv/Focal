@@ -112,7 +112,7 @@ jobs:
       - name: Install Python dependencies & build fast --onedir sidecar
         run: |
           uv pip install --system cython "numpy<2" pyinstaller
-          python scripts/setup_runtime.py --install-deps ${{ matrix.runtime_flag }}
+          python scripts/setup_runtime.py --install-deps --production ${{ matrix.runtime_flag }}
           python scripts/build_sidecar.py
 
       - name: Install Tauri CLI

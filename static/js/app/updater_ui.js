@@ -128,13 +128,24 @@
     const widget = $("update-widget");
     if (!widget) return;
     const info = state.updateInfo;
-    if (!info || !info.available || !info.latest_version) {
+    const hasAppUpdate = Boolean(
+      info && info.available && info.latest_version && getDismissedVersion() !== info.latest_version
+    );
+    const rt = state.runtimeStatus;
+    const recPack = rt && rt.recommended_pack ? rt.recommended_pack : null;
+    const hasRuntimePrompt = Boolean(rt && rt.show_prompt && recPack);
+
+    if (!hasAppUpdate && !hasRuntimePrompt) {
       widget.classList.add("hidden");
       return;
     }
-    if (getDismissedVersion() === info.latest_version) {
-      widget.classList.add("hidden");
-      return;
+
+    const appSection = $("update-app-section");
+    const rtSection = $("update-runtime-section");
+    if (appSection) appSection.classList.toggle("hidden", !hasAppUpdate);
+    if (rtSection) {
+      rtSection.classList.toggle("hidden", !hasRuntimePrompt);
+      rtSection.classList.toggle("has-divider", hasAppUpdate && hasRuntimePrompt);
     }
 
     const pillLabelEl = $("update-pill-label");
@@ -149,42 +160,62 @@
     const cmdBlock = $("update-cmd-block");
 
     const inDesktopApp = isTauriApp();
-    if (tauriBlock) tauriBlock.classList.toggle("hidden", !inDesktopApp);
-    if (cmdBlock) cmdBlock.classList.toggle("hidden", inDesktopApp);
+    if (hasAppUpdate) {
+      if (tauriBlock) tauriBlock.classList.toggle("hidden", !inDesktopApp);
+      if (cmdBlock) cmdBlock.classList.toggle("hidden", inDesktopApp);
 
-    if (pillLabelEl) {
-      pillLabelEl.textContent = inDesktopApp ? t("btn_install_restart") : t("update_badge_title");
-    }
-    if (versionEl) {
-      versionEl.textContent = `v${info.latest_version}`;
-    }
-    if (popVersionsEl) {
-      popVersionsEl.textContent = `v${info.current_version} → v${info.latest_version}`;
-    }
-    if (descEl) {
-      descEl.textContent = t("update_desc_versions", {
-        latest: `v${info.latest_version}`,
-        current: `v${info.current_version}`,
-      });
-    }
-    if (notesEl) {
-      const notes = String(info.notes || "").trim();
-      if (notes) {
-        notesEl.innerHTML = renderReleaseMarkdown(notes);
-        notesEl.classList.remove("hidden");
-      } else {
-        notesEl.innerHTML = "";
-        notesEl.classList.add("hidden");
+      if (pillLabelEl) {
+        pillLabelEl.textContent = inDesktopApp ? t("btn_install_restart") : t("update_badge_title");
       }
+      if (versionEl) {
+        versionEl.textContent = `v${info.latest_version}`;
+      }
+      if (popVersionsEl) {
+        popVersionsEl.textContent = `v${info.current_version} → v${info.latest_version}`;
+      }
+      if (descEl) {
+        descEl.textContent = t("update_desc_versions", {
+          latest: `v${info.latest_version}`,
+          current: `v${info.current_version}`,
+        });
+      }
+      if (notesEl) {
+        const notes = String(info.notes || "").trim();
+        if (notes) {
+          notesEl.innerHTML = renderReleaseMarkdown(notes);
+          notesEl.classList.remove("hidden");
+        } else {
+          notesEl.innerHTML = "";
+          notesEl.classList.add("hidden");
+        }
+      }
+      if (cmdEl) {
+        cmdEl.textContent = info.update_command || "";
+      }
+      if (hintEl) {
+        hintEl.textContent = info.is_git_repo ? t("update_hint_git") : t("update_hint_zip");
+      }
+      if (linkEl && info.release_url) {
+        linkEl.href = info.release_url;
+      }
+    } else if (hasRuntimePrompt) {
+      if (pillLabelEl) pillLabelEl.textContent = t("runtime_pill_label");
+      if (versionEl) versionEl.textContent = recPack.short_label || "";
     }
-    if (cmdEl) {
-      cmdEl.textContent = info.update_command || "";
-    }
-    if (hintEl) {
-      hintEl.textContent = info.is_git_repo ? t("update_hint_git") : t("update_hint_zip");
-    }
-    if (linkEl && info.release_url) {
-      linkEl.href = info.release_url;
+
+    if (hasRuntimePrompt) {
+      const rtPackEl = $("runtime-prompt-pack");
+      const rtDescEl = $("runtime-prompt-desc");
+      if (rtPackEl) {
+        rtPackEl.textContent = `${recPack.provider_label || recPack.short_label} · ~${Number(recPack.estimated_mb || 0).toFixed(0)} ${t("unit_mb")}`;
+      }
+      if (rtDescEl) {
+        rtDescEl.textContent = t("runtime_prompt_desc", {
+          gpu: rt.gpu_name || rt.active_label || rt.os_name,
+          pack: recPack.provider_label || recPack.short_label,
+          mb: Number(recPack.estimated_mb || 0).toFixed(0),
+        });
+      }
     }
 
     setUpdateExpanded(state.updateExpanded);
@@ -341,4 +372,5 @@
   FA.bindUpdaterHandlers = bindUpdaterHandlers;
   FA.checkForUpdates = checkForUpdates;
   FA.renderUpdateWidget = renderUpdateWidget;
+  FA.setUpdateExpanded = setUpdateExpanded;
 })();

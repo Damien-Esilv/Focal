@@ -36,6 +36,21 @@ def run_server(host: str = "127.0.0.1", port: int = DEFAULT_PORT, *, headless: b
 
     logger.info("Starting Focal server on http://%s:%s (pid=%s, python=%s)", host, port, os.getpid(), sys.version.split()[0])
     try:
+        from core.runtime_bootstrap import bootstrap_active_runtime
+
+        rt_state = bootstrap_active_runtime()
+        if rt_state.get("active_pack_id"):
+            logger.info(
+                "Loaded hardware runtime pack: %s (%s)",
+                rt_state.get("active_pack_id"),
+                rt_state.get("active_provider"),
+            )
+        elif rt_state.get("fallback_reason"):
+            logger.warning("Hardware runtime pack fallback: %s", rt_state.get("fallback_reason"))
+    except Exception as rt_exc:
+        logger.warning("Hardware runtime bootstrap skipped due to error: %s", rt_exc)
+
+    try:
         import uvicorn
 
         uvicorn.run(
@@ -61,7 +76,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", str(DEFAULT_PORT))))
     parser.add_argument("--headless", action="store_true", help="Always redirect stdout/stderr to data/server.log")
+    parser.add_argument("--probe-runtime", default="", help="Internal: probe an extracted runtime pack directory and exit")
+    parser.add_argument("--probe-provider", default="CPUExecutionProvider", help="Internal: expected ExecutionProvider for --probe-runtime")
     args = parser.parse_args(argv)
+    if args.probe_runtime:
+        from core.runtime_bootstrap import run_runtime_probe
+
+        return run_runtime_probe(Path(args.probe_runtime), args.probe_provider)
     return run_server(host=args.host, port=args.port, headless=args.headless)
 
 

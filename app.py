@@ -21,6 +21,8 @@ from core.logging_utils import configure_runtime_logging, get_server_log_path
 from core.model_hub import model_manager
 from core.pet_engine import pet_engine
 from core.pipeline import pipeline
+from core.runtime_bootstrap import mark_boot_healthy
+from core.runtime_hub import runtime_manager
 from core.storage import cleanup_incomplete_artifacts, clear_all_caches, get_app_settings
 from core.updater import check_for_updates
 from routes.events import router as events_router
@@ -28,6 +30,7 @@ from routes.models import router as models_router
 from routes.people import router as people_router
 from routes.people import share_group_photos_with_other_people as _share_group_photos_with_other_people
 from routes.results import router as results_router
+from routes.runtimes import router as runtimes_router
 
 _logger = configure_runtime_logging()
 try:
@@ -38,6 +41,10 @@ except Exception:
     pass
 
 app = FastAPI(title=f"{APP_NAME} (Local)", version=APP_VERSION)
+try:
+    mark_boot_healthy()
+except Exception:
+    pass
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.mount("/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
 
@@ -168,6 +175,7 @@ def api_status() -> dict[str, Any]:
         "model": engine.status,
         "pet_model": pet_engine.status,
         "models": model_manager.get_models_status(active_pet_variant=settings.get("pet_reid_variant", "base")),
+        "runtime": runtime_manager.get_status(active_provider=engine.active_provider, settings=settings),
         "active_job_id": pipeline.get_active_job_id(),
         "default_output_dir": DEFAULT_OUTPUT_DIR,
         "platform": sys.platform,
@@ -249,6 +257,7 @@ def api_shutdown() -> dict[str, Any]:
 
 
 app.include_router(models_router)
+app.include_router(runtimes_router)
 app.include_router(events_router)
 app.include_router(people_router)
 app.include_router(results_router)

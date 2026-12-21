@@ -1,0 +1,443 @@
+"""Comprehensive tests for On-Demand Hardware Runtime Packs (bootstrap, resolver, probe, API)."""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import importlib.abc
+import importlib.machinery
+import json
+import sys
+import time
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+
+def _make_fake_wheel(dest: Path, files: dict[str, bytes]) -> tuple[Path, str]:
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, content in files.items():
+            zf.writestr(name, content)
+    digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+    return dest, digest
+
+
+def test_runtime_catalog_os_filtering_and_prompt_eligibility(tmp_path: Path, monkeypatch):
+    from core import runtime_bootstrap as rb
+    from core import runtime_hub as rh
+
+    monkeypatch.setenv("FOCAL_RUNTIME_DIR", str(tmp_path / "runtime"))
+    rb._reset_bootstrap_state()
+
+    # 1. macOS ARM64 & Intel: zero downloadable packs, zero prompt
+    assert rh.get_runtime_catalog("macOS", "arm64") == {}
+    assert rh.get_runtime_catalog("macOS", "x86_64") == {}
+    mac_st = rh.RuntimePackManager().get_status(
+        hw_profile={
+            "os_name": "macOS",
+            "arch": "arm64",
+            "physical_cores": 11,
+            "cpu_cores": 11,
+            "active_gpu_name": "",
+            "gpu_adapters": [],
+            "gpu_class": "unknown",
+            "intel_igpu_only": False,
+            "primary_provider": "CoreMLExecutionProvider",
+        },
+        active_provider="CoreMLExecutionProvider",
+        settings={"runtime_scan_completed": False, "runtime_prompt_dismissed": False},
+    )
+    assert mac_st["packs"] == []
+    assert mac_st["show_prompt"] is False
+
+    # 2. Windows Intel iGPU: recommends win_openvino AND shows top-bar prompt initially
+    win_intel_st = rh.RuntimePackManager().get_status(
+        hw_profile={
+            "os_name": "Windows",
+            "arch": "x86_64",
+            "physical_cores": 4,
+            "cpu_cores": 8,
+            "active_gpu_name": "Intel(R) Iris(R) Plus Graphics",
+            "gpu_adapters": ["Intel(R) Iris(R) Plus Graphics"],
+            "gpu_class": "intel_igpu_only",
+            "intel_igpu_only": True,
+            "primary_provider": "CPUExecutionProvider",
+        },
+        active_provider="CPUExecutionProvider",
+        settings={"runtime_scan_completed": False, "runtime_prompt_dismissed": False},
+    )
+    assert [p["id"] for p in win_intel_st["packs"]] == [rh.WIN_OPENVINO_ID]
+    assert win_intel_st["recommended_pack_id"] == rh.WIN_OPENVINO_ID
+    assert win_intel_st["show_prompt"] is True
+
+    # 3. Windows NVIDIA: lists win_cuda12 as optional in Settings, NO top-bar prompt (Option A)
+    win_nv_st = rh.RuntimePackManager().get_status(
+        hw_profile={
+            "os_name": "Windows",
+            "arch": "x86_64",
+            "physical_cores": 8,
+            "cpu_cores": 16,
+            "active_gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+            "gpu_adapters": ["Intel(R) UHD Graphics", "NVIDIA GeForce RTX 4060 Laptop GPU"],
+            "gpu_class": "discrete_gpu",
+            "intel_igpu_only": False,
+            "primary_provider": "DmlExecutionProvider",
+        },
+        active_provider="DmlExecutionProvider",
+        settings={"runtime_scan_completed": False, "runtime_prompt_dismissed": False},
+    )
+    assert [p["id"] for p in win_nv_st["packs"]] == [rh.WIN_CUDA12_ID]
+    assert win_nv_st["show_prompt"] is False
+
+    # 4. Linux NVIDIA: recommends linux_cuda12, zero Windows packs leaked
+    lin_nv_st = rh.RuntimePackManager().get_status(
+        hw_profile={
+            "os_name": "Linux",
+            "arch": "x86_64",
+            "physical_cores": 8,
+            "cpu_cores": 16,
+            "active_gpu_name": "NVIDIA GPU",
+            "gpu_adapters": ["NVIDIA GPU"],
+            "gpu_class": "discrete_gpu",
+            "intel_igpu_only": False,
+            "primary_provider": "CPUExecutionProvider",
+        },
+        active_provider="CPUExecutionProvider",
+        settings={"runtime_scan_completed": False, "runtime_prompt_dismissed": False},
+    )
+    assert [p["id"] for p in lin_nv_st["packs"]] == [rh.LINUX_CUDA12_ID]
+    assert lin_nv_st["show_prompt"] is True
+    assert all(not p["id"].startswith("win_") for p in lin_nv_st["packs"])
+
+
+def test_pypi_wheel_resolver_sha256_and_zipslip_guard(tmp_path: Path):
+    from core import runtime_hub as rh
+
+    # Mock PyPI JSON with a newer 1.24.0 release (blocked on numpy<2) and a valid 1.23.2 release
+    fake_pypi = {
+        "releases": {
+            "1.24.0": [
+                {
+                    "filename": "onnxruntime_openvino-1.24.0-cp312-cp312-win_amd64.whl",
+                    "packagetype": "bdist_wheel",
+                    "url": "https://files.example/ort-1.24.0.whl",
+                    "digests": {"sha256": "aaa"},
+                    "size": 1000,
+                }
+            ],
+            "1.23.2": [
+                {
+                    "filename": "onnxruntime_openvino-1.23.2-cp312-cp312-manylinux_2_28_x86_64.whl",
+                    "packagetype": "bdist_wheel",
+                    "url": "https://files.example/ort-1.23.2-linux.whl",
+                    "digests": {"sha256": "bbb"},
+                    "size": 2000,
+                },
+                {
+                    "filename": "onnxruntime_openvino-1.23.2-cp312-cp312-win_amd64.whl",
+                    "packagetype": "bdist_wheel",
+                    "url": "https://files.example/ort-1.23.2-win.whl",
+                    "digests": {"sha256": "ccc"},
+                    "size": 3000,
+                },
+            ],
+        }
+    }
+
+    class FakeResp:
+        def __init__(self, payload: Any, text: str = "") -> None:
+            self._payload = payload
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> Any:
+            return self._payload
+
+    bounds = rh._version_bounds_for_package("onnxruntime-openvino", numpy_major=1)
+    chosen_win = rh.resolve_pypi_package_wheel(
+        "onnxruntime-openvino",
+        py_abi="cp312",
+        os_name="Windows",
+        arch="x86_64",
+        version_bounds=bounds,
+        http_get=lambda _u, timeout=25: FakeResp(fake_pypi),
+    )
+    assert chosen_win["filename"] == "onnxruntime_openvino-1.23.2-cp312-cp312-win_amd64.whl"
+    assert chosen_win["sha256"] == "ccc"
+
+    chosen_lin = rh.resolve_pypi_package_wheel(
+        "onnxruntime-openvino",
+        py_abi="cp312",
+        os_name="Linux",
+        arch="x86_64",
+        version_bounds=bounds,
+        http_get=lambda _u, timeout=25: FakeResp(fake_pypi),
+    )
+    assert chosen_lin["filename"] == "onnxruntime_openvino-1.23.2-cp312-cp312-manylinux_2_28_x86_64.whl"
+
+    # PEP 503 simple HTML index resolution (ROCm)
+    html_index = (
+        '<a href="onnxruntime_rocm-1.22.0-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=deadbeef">whl</a>'
+    )
+    chosen_rocm = rh.resolve_pypi_package_wheel(
+        "onnxruntime-rocm",
+        py_abi="cp312",
+        os_name="Linux",
+        arch="x86_64",
+        version_bounds=bounds,
+        index_url="https://repo.radeon.com/rocm/manylinux/rocm-rel-6.2/",
+        http_get=lambda _u, timeout=25: FakeResp({}, text=html_index),
+    )
+    assert chosen_rocm["sha256"] == "deadbeef"
+    assert chosen_rocm["filename"].startswith("onnxruntime_rocm-1.22.0-")
+
+    # SHA256 verification + zip-slip guard
+    good_whl, good_sha = _make_fake_wheel(
+        tmp_path / "good.whl",
+        {"dummy_pkg/__init__.py": b"VALUE = 42\n", "dummy_pkg-1.0.dist-info/METADATA": b"Name: dummy\n"},
+    )
+    rh.verify_sha256(good_whl, good_sha)
+    with pytest.raises(RuntimeError, match="SHA256 mismatch"):
+        rh.verify_sha256(good_whl, "0" * 64)
+
+    site_out = tmp_path / "site"
+    tops = rh.extract_wheel_safe(good_whl, site_out)
+    assert tops == {"dummy_pkg"}
+    assert (site_out / "dummy_pkg" / "__init__.py").is_file()
+    assert not (site_out / "dummy_pkg-1.0.dist-info").exists()
+
+    evil_whl, _ = _make_fake_wheel(tmp_path / "evil.whl", {"../escape.txt": b"pwn"})
+    with pytest.raises(RuntimeError, match="Unsafe wheel member"):
+        rh.extract_wheel_safe(evil_whl, tmp_path / "site_evil")
+
+
+def test_runtime_bootstrap_precedence_abi_guard_crash_rollback_and_pending_delete(tmp_path: Path):
+    from core import runtime_bootstrap as rb
+
+    rdir = tmp_path / "runtime"
+    pack_dir = rdir / "test_pack"
+    (pack_dir / "focal_shadow_pkg").mkdir(parents=True)
+    (pack_dir / "focal_shadow_pkg" / "__init__.py").write_text("SOURCE = 'runtime_pack'\n", encoding="utf-8")
+    (pack_dir / rb.COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
+    (pack_dir / rb.MANIFEST_FILE_NAME).write_text(
+        json.dumps(
+            {
+                "pack_id": "test_pack",
+                "provider": "OpenVINOExecutionProvider",
+                "python_abi": rb.current_python_abi(),
+                "top_level_packages": ["focal_shadow_pkg"],
+                "dll_dirs": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (rdir / rb.ACTIVE_FILE_NAME).write_text(json.dumps({"pack_id": "test_pack"}), encoding="utf-8")
+
+    # Fake PyInstaller FrozenImporter sitting at index 0 before bootstrap
+    class FakeFrozenLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            module.SOURCE = "frozen_builtin"
+
+    class FakeFrozenFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "focal_shadow_pkg":
+                return importlib.machinery.ModuleSpec(fullname, FakeFrozenLoader())
+            return None
+
+    fake_frozen = FakeFrozenFinder()
+    orig_meta = list(sys.meta_path)
+    orig_path = list(sys.path)
+    try:
+        sys.meta_path.insert(0, fake_frozen)
+        sys.modules.pop("focal_shadow_pkg", None)
+
+        st = rb.bootstrap_active_runtime(rdir)
+        assert st["active_pack_id"] == "test_pack"
+        assert sys.meta_path[0] is rb._ACTIVE_FINDER
+        # RuntimePackFinder must shadow FakeFrozenFinder for focal_shadow_pkg
+        mod = importlib.import_module("focal_shadow_pkg")
+        assert getattr(mod, "SOURCE", None) == "runtime_pack"
+        # Non-pack imports return None from RuntimePackFinder (0 ms pass-through)
+        assert rb._ACTIVE_FINDER.find_spec("json") is None
+        assert (rdir / rb.BOOT_ATTEMPT_FILE).is_file()
+
+        rb.mark_boot_healthy(rdir)
+        assert not (rdir / rb.BOOT_ATTEMPT_FILE).is_file()
+
+        # Simulate previous crash (stale .boot_attempt.json with dead PID) -> automatic rollback
+        (rdir / rb.BOOT_ATTEMPT_FILE).write_text(json.dumps({"pack_id": "test_pack", "pid": 9999999}), encoding="utf-8")
+        st_crash = rb.bootstrap_active_runtime(rdir)
+        assert st_crash["active_pack_id"] is None
+        assert st_crash["fallback_reason"] == "boot_crash_rollback"
+        assert not (rdir / rb.ACTIVE_FILE_NAME).exists()
+
+        # Simulate ABI mismatch after Python upgrade -> graceful skip without deleting pack
+        (pack_dir / rb.MANIFEST_FILE_NAME).write_text(
+            json.dumps({"pack_id": "test_pack", "provider": "OpenVINOExecutionProvider", "python_abi": "cp399"}),
+            encoding="utf-8",
+        )
+        (rdir / rb.ACTIVE_FILE_NAME).write_text(json.dumps({"pack_id": "test_pack"}), encoding="utf-8")
+        st_abi = rb.bootstrap_active_runtime(rdir)
+        assert st_abi["active_pack_id"] is None
+        assert st_abi["fallback_reason"] == "abi_mismatch"
+        assert pack_dir.is_dir()
+
+        # Pending delete queue cleans up locked pack on next boot
+        (rdir / rb.PENDING_DELETE_FILE).write_text(json.dumps(["test_pack"]), encoding="utf-8")
+        (rdir / rb.ACTIVE_FILE_NAME).unlink(missing_ok=True)
+        rb.bootstrap_active_runtime(rdir)
+        assert not pack_dir.exists()
+        assert not (rdir / rb.PENDING_DELETE_FILE).exists()
+    finally:
+        sys.modules.pop("focal_shadow_pkg", None)
+        sys.meta_path[:] = orig_meta
+        sys.path[:] = orig_path
+        rb._ACTIVE_FINDER = None
+        rb._reset_bootstrap_state()
+
+
+def test_runtime_api_download_probe_lifecycle_and_cleanup(tmp_path: Path, monkeypatch):
+    import app as app_mod
+    from core import config as cfg
+    from core import runtime_bootstrap as rb
+    from core import runtime_hub as rh
+    from core import storage
+
+    rdir = tmp_path / "runtime"
+    monkeypatch.setenv("FOCAL_RUNTIME_DIR", str(rdir))
+    monkeypatch.setattr(cfg, "RUNTIME_DIR", rdir)
+    rb._reset_bootstrap_state()
+
+    # Fake Windows Intel iGPU hardware profile
+    win_intel_hw = {
+        "os_name": "Windows",
+        "arch": "x86_64",
+        "physical_cores": 4,
+        "cpu_cores": 8,
+        "active_gpu_name": "Intel(R) Iris(R) Plus Graphics",
+        "gpu_adapters": ["Intel(R) Iris(R) Plus Graphics"],
+        "gpu_class": "intel_igpu_only",
+        "intel_igpu_only": True,
+        "primary_provider": "CPUExecutionProvider",
+    }
+    monkeypatch.setattr(rh.runtime_manager, "_cached_hw", win_intel_hw)
+    monkeypatch.setattr(rh, "detect_hardware_profile", lambda: dict(win_intel_hw))
+
+    # Startup cleanup purges .staging/ and incomplete pack dirs lacking .complete
+    (rdir / ".staging" / "win_openvino").mkdir(parents=True)
+    (rdir / "broken_pack").mkdir(parents=True)
+    cleaned = storage.cleanup_incomplete_artifacts()
+    assert cleaned["temp_files_removed"] >= 2
+    assert not (rdir / ".staging").exists()
+    assert not (rdir / "broken_pack").exists()
+
+    client = TestClient(app_mod.app)
+
+    # Initial GET /api/runtimes shows prompt on Windows Intel iGPU
+    r0 = client.get("/api/runtimes")
+    assert r0.status_code == 200
+    d0 = r0.json()
+    assert d0["show_prompt"] is True
+    assert d0["recommended_pack_id"] == rh.WIN_OPENVINO_ID
+
+    # POST /api/runtimes/scan marks scan completed -> header prompt disappears permanently
+    r_scan = client.post("/api/runtimes/scan", json={"mark_completed": True})
+    assert r_scan.status_code == 200
+    assert r_scan.json()["show_prompt"] is False
+
+    # Prepare a fake wheel served via mocked resolver + downloader
+    whl_path, whl_sha = _make_fake_wheel(
+        tmp_path / "fake_ov.whl",
+        {"onnxruntime/__init__.py": b"__version__ = '1.23.2'\n", "openvino/__init__.py": b"__version__ = '2025.0'\n"},
+    )
+    whl_bytes = whl_path.read_bytes()
+
+    monkeypatch.setattr(
+        rh,
+        "resolve_pypi_package_wheel",
+        lambda pkg, **_kw: {
+            "filename": f"{pkg.replace('-', '_')}-1.0-cp312-cp312-win_amd64.whl",
+            "url": f"https://mock.local/{pkg}.whl",
+            "sha256": whl_sha,
+            "size": len(whl_bytes),
+        },
+    )
+
+    class FakeStreamResp:
+        status_code = 200
+        headers = {"Content-Length": str(len(whl_bytes))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=131072):
+            yield whl_bytes
+
+    monkeypatch.setattr(rh.requests, "get", lambda *_a, **_kw: FakeStreamResp())
+
+    # Case 1: Probe failure rolls back cleanly without creating active.json
+    monkeypatch.setattr(rh, "probe_staged_pack", lambda _dir, _prov: (False, "GPU driver error"))
+    r_fail = client.post("/api/runtimes/download", json={"pack_id": rh.WIN_OPENVINO_ID})
+    assert r_fail.status_code == 200
+    tid_fail = r_fail.json()["task"]["task_id"]
+    for _ in range(50):
+        t_obj = rh.runtime_manager.get_task(tid_fail)
+        if t_obj and t_obj.status != "running":
+            break
+        time.sleep(0.05)
+    assert rh.runtime_manager.get_task(tid_fail).status == "error"
+    assert not (rdir / rh.WIN_OPENVINO_ID).exists()
+    assert not (rdir / rb.ACTIVE_FILE_NAME).exists()
+
+    # Case 2: Probe success installs atomically, writes .complete, and auto-activates in active.json
+    monkeypatch.setattr(rh, "probe_staged_pack", lambda _dir, _prov: (True, ""))
+    r_ok = client.post("/api/runtimes/download", json={"pack_id": rh.WIN_OPENVINO_ID})
+    assert r_ok.status_code == 200
+    tid_ok = r_ok.json()["task"]["task_id"]
+    for _ in range(50):
+        t_obj = rh.runtime_manager.get_task(tid_ok)
+        if t_obj and t_obj.status != "running":
+            break
+        time.sleep(0.05)
+    snap_ok = rh.runtime_manager.get_task(tid_ok).snapshot()
+    assert snap_ok["status"] == "completed"
+    assert snap_ok["activated"] is True
+    assert (rdir / rh.WIN_OPENVINO_ID / rb.COMPLETE_MARKER).is_file()
+    assert (rdir / rb.ACTIVE_FILE_NAME).is_file()
+
+    # Reset to built-in removes active.json
+    r_reset = client.post("/api/runtimes/reset")
+    assert r_reset.status_code == 200
+    assert not (rdir / rb.ACTIVE_FILE_NAME).exists()
+
+    # Re-activate writes active.json again
+    r_act = client.post(f"/api/runtimes/{rh.WIN_OPENVINO_ID}/activate")
+    assert r_act.status_code == 200
+    assert r_act.json()["activated"] is True
+
+    # Simulate pack currently loaded in live process -> DELETE schedules deferred deletion
+    rb._reset_bootstrap_state(active_pack_id=rh.WIN_OPENVINO_ID, active_provider="OpenVINOExecutionProvider")
+    r_del_active = client.delete(f"/api/runtimes/{rh.WIN_OPENVINO_ID}")
+    assert r_del_active.status_code == 200
+    assert r_del_active.json()["pending_restart"] is True
+    assert (rdir / rb.PENDING_DELETE_FILE).is_file()
+
+    # Non-loaded pack -> DELETE removes immediately
+    rb._reset_bootstrap_state()
+    r_del_now = client.delete(f"/api/runtimes/{rh.WIN_OPENVINO_ID}")
+    assert r_del_now.status_code == 200
+    assert r_del_now.json()["pending_restart"] is False
+    assert not (rdir / rh.WIN_OPENVINO_ID).exists()

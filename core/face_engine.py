@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 import threading
 import time
@@ -13,13 +14,18 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+logger = logging.getLogger("focal")
+
 from core.config import DEFAULT_MODEL_NAME
 from core.hardware import (
+    build_benchmark_fingerprint,
     build_session_options,
     detect_hardware_profile,
     get_provider_options,
+    load_cached_dml_benchmark,
     provider_ctx_id,
     provider_label,
+    save_cached_dml_benchmark,
 )
 
 
@@ -99,7 +105,18 @@ class FaceEngine:
         return dict(self._hardware)
 
     @property
+    def active_provider(self) -> str:
+        return self._active_provider
+
+    @property
     def status(self) -> dict[str, Any]:
+        gpu_name = str(self._hardware.get("active_gpu_name") or "")
+        phys_cores = int(self._hardware.get("physical_cores") or self._hardware["cpu_cores"])
+        summary_accel = (
+            f"{self._active_label} ({gpu_name})"
+            if self._active_provider != "CPUExecutionProvider" and gpu_name
+            else self._active_label
+        )
         return {
             "model": self.model_name,
             "loaded": self._app is not None,
@@ -111,8 +128,12 @@ class FaceEngine:
                 "os_name": self._hardware["os_name"],
                 "arch": self._hardware["arch"],
                 "cpu_cores": self._hardware["cpu_cores"],
+                "physical_cores": phys_cores,
+                "gpu_name": gpu_name,
+                "gpu_class": str(self._hardware.get("gpu_class") or "unknown"),
+                "dml_device_id": int(self._hardware.get("dml_device_id") or 0),
                 "primary_label": self._active_label,
-                "summary": f"{self._hardware['os_name']} {self._hardware['arch']} · {self._hardware['cpu_cores']} cores · {self._active_label}",
+                "summary": f"{self._hardware['os_name']} {self._hardware['arch']} · {phys_cores}c · {summary_accel}",
             },
         }
 
@@ -196,7 +217,7 @@ class FaceEngine:
                         sess_opts = build_session_options(cand, self._hardware)
                     except Exception:
                         sess_opts = None
-                    prov_opts = [get_provider_options(p) for p in cand_providers]
+                    prov_opts = [get_provider_options(p, hw_profile=self._hardware) for p in cand_providers]
 
                     try:
                         app = self._build_face_analysis(
@@ -227,22 +248,53 @@ class FaceEngine:
                         ):
                             continue
 
-                        # On Windows integrated GPUs (e.g. Intel Iris Plus / UHD), DirectML sequential
-                        # per-face dispatch can be 3-6x slower than AVX-512/AVX2 CPU with batched ArcFace.
-                        # Run a ~0.4s micro-benchmark to keep DirectML on fast dGPUs and pick CPU on slow iGPUs.
+                        # Known discrete GPUs (NVIDIA / AMD RX / Intel Arc) skip benchmarking (0 ms overhead).
+                        # Ambiguous / integrated GPUs (AMD Vega/680M/780M, Qualcomm, unknown) run a sustained
+                        # benchmark ONCE and persist the winning provider in hw_bench.json.
                         if (
                             bound_provider == "DmlExecutionProvider"
+                            and self._hardware.get("gpu_class") != "discrete_gpu"
                             and os.environ.get("FOCAL_OFFLINE_TESTS") != "1"
                             and getattr(FaceAnalysis, "__module__", "").startswith("insightface")
                         ):
-                            faster_cpu = self._pick_faster_cpu_over_dml(FaceAnalysis, app)
-                            if faster_cpu is not None:
-                                app = faster_cpu
+                            fp = build_benchmark_fingerprint(self._hardware)
+                            cached_winner = load_cached_dml_benchmark(fp)
+                            if cached_winner == "CPUExecutionProvider":
+                                cpu_sess = build_session_options("CPUExecutionProvider", self._hardware)
+                                cpu_prov_opts = [get_provider_options("CPUExecutionProvider", hw_profile=self._hardware)]
+                                cpu_app = self._build_face_analysis(
+                                    FaceAnalysis,
+                                    self.model_name,
+                                    ["CPUExecutionProvider"],
+                                    cpu_prov_opts,
+                                    cpu_sess,
+                                )
+                                cpu_app.prepare(ctx_id=-1, det_size=self.det_size)
+                                app = cpu_app
                                 bound_provider = "CPUExecutionProvider"
+                                logger.info("DirectML vs CPU cached decision: selected=CPUExecutionProvider")
+                            elif cached_winner == "DmlExecutionProvider":
+                                logger.info("DirectML vs CPU cached decision: selected=DmlExecutionProvider")
+                            else:
+                                faster_cpu = self._pick_faster_cpu_over_dml(FaceAnalysis, app, fingerprint=fp)
+                                if faster_cpu is not None:
+                                    app = faster_cpu
+                                    bound_provider = "CPUExecutionProvider"
 
                         self._active_provider = bound_provider
                         self._active_label = provider_label(bound_provider)
                         self._app = app
+                        logger.info(
+                            "FaceEngine ready: provider=%s (%s), gpu=%s, gpu_class=%s, dml_device_id=%s, physical_cores=%s, cpu_intra_threads=%s, intel_igpu_only=%s",
+                            bound_provider,
+                            self._active_label,
+                            self._hardware.get("active_gpu_name") or "none",
+                            self._hardware.get("gpu_class", "unknown"),
+                            self._hardware.get("dml_device_id", 0),
+                            self._hardware.get("physical_cores"),
+                            self._hardware.get("cpu_intra_threads"),
+                            self._hardware.get("intel_igpu_only", False),
+                        )
                         return self._app
                     except Exception as exc:
                         last_exc = exc
@@ -259,8 +311,14 @@ class FaceEngine:
             finally:
                 self._loading = False
 
-    def _pick_faster_cpu_over_dml(self, face_analysis_cls: Any, dml_app: Any) -> Any | None:
-        """Benchmark DirectML vs tuned CPU MLAS (with batched ArcFace); return CPU app if faster."""
+    def _pick_faster_cpu_over_dml(
+        self,
+        face_analysis_cls: Any,
+        dml_app: Any,
+        *,
+        fingerprint: str | None = None,
+    ) -> Any | None:
+        """Sustained multi-pass benchmark: DirectML vs tuned CPU MLAS (batched ArcFace); return CPU app if faster."""
         try:
             dml_det = getattr(dml_app, "det_model", None)
             dml_models = getattr(dml_app, "models", None)
@@ -269,16 +327,20 @@ class FaceEngine:
                 return None
 
             bench_img = np.zeros((480, 640, 3), dtype=np.uint8)
-            bench_crops = [np.zeros((112, 112, 3), dtype=np.uint8) for _ in range(4)]
+            bench_crops = [np.zeros((112, 112, 3), dtype=np.uint8) for _ in range(6)]
 
-            t0 = time.perf_counter()
+            # Warmup + 3 sustained passes on DirectML (avoids single-burst iGPU Turbo bias)
             dml_det.detect(bench_img, max_num=0, metric="default")
-            for c in bench_crops:
-                dml_rec.get_feat([c])
+            dml_rec.get_feat([bench_crops[0]])
+            t0 = time.perf_counter()
+            for _ in range(3):
+                dml_det.detect(bench_img, max_num=0, metric="default")
+                for c in bench_crops:
+                    dml_rec.get_feat([c])
             t_dml = time.perf_counter() - t0
 
             cpu_sess = build_session_options("CPUExecutionProvider", self._hardware)
-            cpu_prov_opts = [get_provider_options("CPUExecutionProvider")]
+            cpu_prov_opts = [get_provider_options("CPUExecutionProvider", hw_profile=self._hardware)]
             cpu_app = self._build_face_analysis(
                 face_analysis_cls,
                 self.model_name,
@@ -293,16 +355,27 @@ class FaceEngine:
             if cpu_det is None or cpu_rec is None or not hasattr(cpu_rec, "get_feat"):
                 return None
 
-            # One warmup pass on CPU before timing
+            # Warmup + 3 sustained passes on CPU (batched ArcFace)
             cpu_det.detect(bench_img, max_num=0, metric="default")
             cpu_rec.get_feat(bench_crops)
 
             t1 = time.perf_counter()
-            cpu_det.detect(bench_img, max_num=0, metric="default")
-            cpu_rec.get_feat(bench_crops)
+            for _ in range(3):
+                cpu_det.detect(bench_img, max_num=0, metric="default")
+                cpu_rec.get_feat(bench_crops)
             t_cpu = time.perf_counter() - t1
 
-            if t_cpu < t_dml * 0.95:
+            choose_cpu = t_cpu <= t_dml * 1.05
+            winner = "CPUExecutionProvider" if choose_cpu else "DmlExecutionProvider"
+            if fingerprint:
+                save_cached_dml_benchmark(fingerprint, winner, t_dml, t_cpu)
+            logger.info(
+                "DirectML vs CPU benchmark (3x6 faces): dml=%.3fs, cpu=%.3fs -> selected=%s",
+                t_dml,
+                t_cpu,
+                winner,
+            )
+            if choose_cpu:
                 return cpu_app
         except Exception:
             return None

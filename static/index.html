@@ -63,36 +63,54 @@
             <span id="update-widget-version" class="update-pill-version"></span>
           </button>
           <div id="update-widget-body" class="update-popover hidden" role="dialog" aria-label="Update available">
-            <div class="update-popover-head">
-              <div>
-                <strong class="update-widget-title" data-i18n="update_badge_title">Update available</strong>
-                <span id="update-popover-versions" class="update-widget-version"></span>
+            <div id="update-app-section" class="update-app-section">
+              <div class="update-popover-head">
+                <div>
+                  <strong class="update-widget-title" data-i18n="update_badge_title">Update available</strong>
+                  <span id="update-popover-versions" class="update-widget-version"></span>
+                </div>
+                <button id="btn-update-dismiss" class="update-dismiss-btn" type="button" data-i18n-title="btn_dismiss_update" title="Dismiss">×</button>
               </div>
-              <button id="btn-update-dismiss" class="update-dismiss-btn" type="button" data-i18n-title="btn_dismiss_update" title="Dismiss">×</button>
-            </div>
-            <p id="update-widget-desc" class="update-widget-desc"></p>
-            <div id="update-widget-notes" class="update-widget-notes hidden"></div>
-            <div id="update-tauri-block" class="update-tauri-block hidden">
-              <button id="btn-install-update" class="btn-wipe btn-wipe-red btn-sm update-install-btn" type="button">
-                <span class="btn-label" id="btn-install-update-label" data-i18n="btn_install_restart">Install &amp; restart</span>
-              </button>
-              <div id="update-tauri-progress" class="model-progress-track hidden">
-                <div id="update-tauri-progress-fill" class="model-progress-fill" style="width: 0%"></div>
-              </div>
-              <p class="update-cmd-hint" data-i18n="update_tauri_hint">Automatically downloads and installs the update, then restarts Focal.</p>
-            </div>
-            <div id="update-cmd-block" class="update-cmd-block">
-              <span class="update-cmd-label" data-i18n="update_command_label">Update command</span>
-              <div class="update-cmd-row">
-                <code id="update-command-text" class="update-cmd-code"></code>
-                <button id="btn-copy-update-cmd" class="btn-wipe btn-wipe-red btn-xs" type="button">
-                  <span class="btn-label" id="btn-copy-update-cmd-label" data-i18n="btn_copy">Copy</span>
+              <p id="update-widget-desc" class="update-widget-desc"></p>
+              <div id="update-widget-notes" class="update-widget-notes hidden"></div>
+              <div id="update-tauri-block" class="update-tauri-block hidden">
+                <button id="btn-install-update" class="btn-wipe btn-wipe-red btn-sm update-install-btn" type="button">
+                  <span class="btn-label" id="btn-install-update-label" data-i18n="btn_install_restart">Install &amp; restart</span>
                 </button>
+                <div id="update-tauri-progress" class="model-progress-track hidden">
+                  <div id="update-tauri-progress-fill" class="model-progress-fill" style="width: 0%"></div>
+                </div>
+                <p class="update-cmd-hint" data-i18n="update_tauri_hint">Automatically downloads and installs the update, then restarts Focal.</p>
               </div>
-              <p id="update-cmd-hint" class="update-cmd-hint"></p>
+              <div id="update-cmd-block" class="update-cmd-block">
+                <span class="update-cmd-label" data-i18n="update_command_label">Update command</span>
+                <div class="update-cmd-row">
+                  <code id="update-command-text" class="update-cmd-code"></code>
+                  <button id="btn-copy-update-cmd" class="btn-wipe btn-wipe-red btn-xs" type="button">
+                    <span class="btn-label" id="btn-copy-update-cmd-label" data-i18n="btn_copy">Copy</span>
+                  </button>
+                </div>
+                <p id="update-cmd-hint" class="update-cmd-hint"></p>
+              </div>
+              <div class="update-widget-actions">
+                <a id="update-release-link" class="update-release-link" href="#" target="_blank" rel="noopener noreferrer" data-i18n="update_view_release">View release on GitHub →</a>
+              </div>
             </div>
-            <div class="update-widget-actions">
-              <a id="update-release-link" class="update-release-link" href="#" target="_blank" rel="noopener noreferrer" data-i18n="update_view_release">View release on GitHub →</a>
+            <div id="update-runtime-section" class="update-runtime-section hidden">
+              <div class="update-popover-head">
+                <div>
+                  <strong class="update-widget-title" data-i18n="runtime_prompt_title">Hardware optimization</strong>
+                  <span id="runtime-prompt-pack" class="update-widget-version"></span>
+                </div>
+                <button id="btn-runtime-prompt-dismiss" class="update-dismiss-btn" type="button" data-i18n-title="btn_dismiss_runtime" title="Dismiss">×</button>
+              </div>
+              <p id="runtime-prompt-desc" class="update-widget-desc"></p>
+              <div class="update-runtime-actions">
+                <button id="btn-runtime-prompt-open" class="btn-wipe btn-wipe-red btn-sm update-install-btn" type="button">
+                  <span class="btn-label" data-i18n="btn_runtime_prompt_open">Scan &amp; optimize</span>
+                </button>
+                <button id="btn-runtime-prompt-ignore" class="btn-ghost-light btn-xs" type="button" data-i18n="btn_runtime_prompt_ignore">Ignore</button>
+              </div>
             </div>
           </div>
         </div>
@@ -947,6 +965,7 @@
           <h3 class="face-picker-title" id="settings-modal-title" data-i18n="settings_modal_title">Settings &amp; Local AI Models</h3>
         </div>
         <div class="lightbox-bar-right">
+          <span id="settings-hw-badge" class="settings-total-pill hidden"></span>
           <span id="settings-models-total" class="settings-total-pill"></span>
           <button id="settings-modal-close" class="btn-outline-light" type="button" data-i18n="btn_close_short">Close</button>
         </div>
@@ -970,6 +989,19 @@
             </span>
           </label>
           <div id="settings-cached-events-list" class="settings-cached-events"></div>
+        </div>
+
+        <div class="settings-section" id="settings-hardware-section">
+          <div class="settings-section-head">
+            <div>
+              <h4 class="settings-section-title" data-i18n="settings_section_hardware">Hardware Acceleration</h4>
+              <p class="dark-muted settings-lead" data-i18n="settings_hardware_desc">Download an optional accelerator pack matched to your hardware. Packs are stored separately and preserved across app updates.</p>
+            </div>
+            <button id="btn-scan-hardware" class="btn-outline-light settings-action-btn" type="button" data-i18n="btn_scan_hardware">Scan my hardware</button>
+          </div>
+          <div id="settings-runtime-notice" class="settings-notice hidden"></div>
+          <div id="settings-runtime-summary" class="runtime-summary-card"></div>
+          <div id="settings-runtimes-list" class="settings-models-list"></div>
         </div>
 
         <div class="settings-section">
@@ -1106,6 +1138,7 @@
   <script src="/static/js/app/dialog_ui.js"></script>
   <script src="/static/js/app/events_ui.js"></script>
   <script src="/static/js/app/models_ui.js"></script>
+  <script src="/static/js/app/runtime_ui.js"></script>
   <script src="/static/js/app/updater_ui.js"></script>
   <script src="/static/js/app/people_lightbox.js"></script>
   <script src="/static/js/app/results_ui.js"></script>

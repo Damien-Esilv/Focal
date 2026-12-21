@@ -25,7 +25,12 @@ RESULTS_DIR = DATA_DIR / "results"
 
 
 def _default_settings() -> dict[str, Any]:
-    return {"auto_clear_cache_on_exit": True, "pet_reid_variant": "base"}
+    return {
+        "auto_clear_cache_on_exit": True,
+        "pet_reid_variant": "base",
+        "runtime_scan_completed": False,
+        "runtime_prompt_dismissed": False,
+    }
 
 
 def now_iso() -> str:
@@ -455,6 +460,19 @@ def cleanup_incomplete_artifacts() -> dict[str, int]:
                 except OSError:
                     pass
 
+    # 1b. Remove interrupted runtime pack downloads (.staging and incomplete pack dirs missing .complete)
+    rt_root = Path(cfg.RUNTIME_DIR)
+    if rt_root.is_dir():
+        staging = rt_root / ".staging"
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+            stats["temp_files_removed"] += 1
+        for child in list(rt_root.iterdir()):
+            if child.is_dir() and not child.name.startswith("."):
+                if not (child / ".complete").is_file():
+                    shutil.rmtree(child, ignore_errors=True)
+                    stats["temp_files_removed"] += 1
+
     # 2. Inspect event caches
     if not CACHE_DIR.exists():
         return stats
@@ -564,6 +582,8 @@ def get_app_settings() -> dict[str, Any]:
     return {
         "auto_clear_cache_on_exit": bool(raw.get("auto_clear_cache_on_exit", True)),
         "pet_reid_variant": variant if variant in ("base", "small") else "base",
+        "runtime_scan_completed": bool(raw.get("runtime_scan_completed", False)),
+        "runtime_prompt_dismissed": bool(raw.get("runtime_prompt_dismissed", False)),
     }
 
 
@@ -575,11 +595,17 @@ def update_app_settings(payload: dict[str, Any]) -> dict[str, Any]:
             settings["auto_clear_cache_on_exit"] = bool(payload["auto_clear_cache_on_exit"])
         if "pet_reid_variant" in payload and payload["pet_reid_variant"] in ("base", "small"):
             settings["pet_reid_variant"] = payload["pet_reid_variant"]
+        if "runtime_scan_completed" in payload and payload["runtime_scan_completed"] is not None:
+            settings["runtime_scan_completed"] = bool(payload["runtime_scan_completed"])
+        if "runtime_prompt_dismissed" in payload and payload["runtime_prompt_dismissed"] is not None:
+            settings["runtime_prompt_dismissed"] = bool(payload["runtime_prompt_dismissed"])
         save_state(state)
         variant = settings.get("pet_reid_variant")
         return {
             "auto_clear_cache_on_exit": bool(settings.get("auto_clear_cache_on_exit", True)),
             "pet_reid_variant": variant if variant in ("base", "small") else "base",
+            "runtime_scan_completed": bool(settings.get("runtime_scan_completed", False)),
+            "runtime_prompt_dismissed": bool(settings.get("runtime_prompt_dismissed", False)),
         }
 
 

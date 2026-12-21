@@ -730,3 +730,217 @@ def test_cluster_sse_stream_and_open_folder_resolve_only(tmp_path: Path, monkeyp
     r_open = client.post("/api/open-folder", json={"path": str(photos_dir), "resolve_only": True})
     assert r_open.status_code == 200
     assert Path(r_open.json()["opened"]).resolve() == photos_dir.resolve()
+
+
+def test_windows_intel_igpu_skips_slow_directml_by_default(monkeypatch):
+    from core import hardware as hw
+
+    monkeypatch.delenv("FOCAL_PREFER_DML_INTEL", raising=False)
+    prio_igpu = hw.get_provider_priority("Windows", "x86_64", intel_igpu_only=True)
+    assert prio_igpu.index("CPUExecutionProvider") < prio_igpu.index("DmlExecutionProvider")
+    assert prio_igpu[0] == "OpenVINOExecutionProvider"
+
+    # Discrete GPUs (NVIDIA / AMD / Intel Arc) still keep DirectML ahead of CPU
+    prio_dgpu = hw.get_provider_priority("Windows", "x86_64", intel_igpu_only=False)
+    assert prio_dgpu.index("DmlExecutionProvider") < prio_dgpu.index("CPUExecutionProvider")
+
+
+def test_windows_dxgi_adapter_classification_and_device_id():
+    from core import hardware as hw
+
+    # 1. Hybrid NVIDIA Optimus laptop: idx 0 = Intel UHD (panel), idx 1 = RTX 4060 -> must pick device_id=1
+    optimus = hw.classify_windows_adapters([
+        {"index": 0, "name": "Intel(R) UHD Graphics", "vendor_id": 0x8086, "vram_mb": 128, "is_software": False},
+        {"index": 1, "name": "NVIDIA GeForce RTX 4060 Laptop GPU", "vendor_id": 0x10DE, "vram_mb": 8192, "is_software": False},
+        {"index": 2, "name": "Microsoft Basic Render Driver", "vendor_id": 0x1414, "vram_mb": 0, "is_software": True},
+    ])
+    assert optimus["gpu_class"] == "discrete_gpu"
+    assert optimus["dml_device_id"] == 1
+    assert optimus["intel_igpu_only"] is False
+    assert optimus["has_discrete_gpu"] is True
+    assert hw.get_provider_options("DmlExecutionProvider", hw_profile=optimus) == {"device_id": 1}
+    # Default with no hw_profile stays {"device_id": 0}
+    assert hw.get_provider_options("DmlExecutionProvider") == {"device_id": 0}
+
+    # 2. Intel iGPU-only laptop (e.g. Core i7-1065G7 + Iris Plus + WARP software adapter)
+    intel_only = hw.classify_windows_adapters([
+        {"index": 0, "name": "Intel(R) Iris(R) Plus Graphics", "vendor_id": 0x8086, "vram_mb": 128, "is_software": False},
+        {"index": 1, "name": "Microsoft Basic Render Driver", "vendor_id": 0x1414, "vram_mb": 0, "is_software": True},
+    ])
+    assert intel_only["gpu_class"] == "intel_igpu_only"
+    assert intel_only["intel_igpu_only"] is True
+    assert intel_only["has_discrete_gpu"] is False
+    assert intel_only["adapters"] == ["Intel(R) Iris(R) Plus Graphics"]
+
+    # 3. Intel Arc discrete GPU must NOT be treated as Intel iGPU-only
+    arc = hw.classify_windows_adapters([
+        {"index": 0, "name": "Intel(R) Arc(TM) A770 Graphics", "vendor_id": 0x8086, "vram_mb": 16384, "is_software": False},
+    ])
+    assert arc["gpu_class"] == "discrete_gpu"
+    assert arc["intel_igpu_only"] is False
+
+    # 4. AMD Ryzen integrated GPU (780M) -> amd_igpu (benchmarked once)
+    amd_igpu = hw.classify_windows_adapters([
+        {"index": 0, "name": "AMD Radeon(TM) 780M Graphics", "vendor_id": 0x1002, "vram_mb": 512, "is_software": False},
+    ])
+    assert amd_igpu["gpu_class"] == "amd_igpu"
+    assert amd_igpu["intel_igpu_only"] is False
+    assert amd_igpu["has_discrete_gpu"] is False
+
+
+def test_cpu_session_options_anti_spinning_and_linux_hybrid_cores(tmp_path: Path):
+    from core import hardware as hw
+
+    opts = hw.build_session_options("CPUExecutionProvider", {"cpu_intra_threads": 4})
+    assert opts.intra_op_num_threads == 4
+    assert opts.inter_op_num_threads == 1
+    assert opts.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+    assert opts.get_session_config_entry("session.set_denormal_as_zero") == "1"
+
+    # Simulate Linux sysfs for hybrid CPU: 1 P-core (cpu0+cpu1 -> "0-1") + 2 E-cores (cpu2 -> "2", cpu3 -> "3") = 3 physical cores
+    sysfs = tmp_path / "sys_cpu"
+    for cpu_i, siblings in ((0, "0-1"), (1, "0-1"), (2, "2"), (3, "3")):
+        topo = sysfs / f"cpu{cpu_i}" / "topology"
+        topo.mkdir(parents=True)
+        (topo / "core_cpus_list").write_text(siblings, encoding="utf-8")
+        (topo / "physical_package_id").write_text("0", encoding="utf-8")
+    assert hw._detect_linux_physical_cores(sysfs) == 3
+
+
+def test_persistent_dml_benchmark_cache_and_pet_engine_parity(tmp_path: Path, monkeypatch):
+    from core import hardware as hw
+    from core.pet_engine import PetEngine
+
+    bench_file = tmp_path / "hw_bench.json"
+    hw_prof = {
+        "os_name": "Windows",
+        "arch": "x86_64",
+        "active_gpu_name": "AMD Radeon(TM) Vega 8 Graphics",
+        "dml_device_id": 0,
+        "physical_cores": 4,
+        "cpu_intra_threads": 4,
+        "gpu_class": "amd_igpu",
+        "providers": ["DmlExecutionProvider", "CPUExecutionProvider"],
+        "primary_provider": "DmlExecutionProvider",
+        "primary_label": "DirectML GPU",
+    }
+    fp = hw.build_benchmark_fingerprint(hw_prof)
+    assert hw.load_cached_dml_benchmark(fp, cache_path=bench_file) is None
+
+    hw.save_cached_dml_benchmark(fp, "CPUExecutionProvider", dml_sec=2.1, cpu_sec=0.8, cache_path=bench_file)
+    assert hw.load_cached_dml_benchmark(fp, cache_path=bench_file) == "CPUExecutionProvider"
+    assert hw.load_cached_dml_benchmark(fp + "|changed", cache_path=bench_file) is None
+
+    # Verify PetEngine exposes active_provider, honors cached CPU decision, and passes dml_device_id
+    pe = PetEngine()
+    pe._hardware = dict(hw_prof)
+    pe._hardware["dml_device_id"] = 1
+    assert isinstance(pe.active_provider, str)
+
+    captured_calls: list[tuple[list[str], list[dict]]] = []
+
+    class FakeSession:
+        def __init__(self, _path, sess_options=None, providers=None, provider_options=None):
+            captured_calls.append((list(providers or []), list(provider_options or [])))
+            self._provs = list(providers or ["CPUExecutionProvider"])
+
+        def get_inputs(self):
+            return [type("Inp", (), {"name": "images"})()]
+
+        def run(self, _out, feed):
+            arr = next(iter(feed.values()))
+            return [np.ones((arr.shape[0], 512), dtype=np.float32)]
+
+        def get_providers(self):
+            return self._provs
+
+    import onnxruntime as ort
+
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+    monkeypatch.setattr("core.pet_engine.load_cached_dml_benchmark", lambda _fp: "CPUExecutionProvider")
+    _sess, bound = pe._create_session(tmp_path / "fake.onnx", "pet_reid", (1, 3, 224, 224))
+    assert bound == "CPUExecutionProvider"
+    assert captured_calls[0][0] == ["CPUExecutionProvider"]
+
+    # On discrete GPU with dml_device_id=1, PetEngine must pass device_id=1 to DirectML
+    captured_calls.clear()
+    pe._hardware["gpu_class"] = "discrete_gpu"
+    _sess2, bound2 = pe._create_session(tmp_path / "fake.onnx", "pet_reid", (1, 3, 224, 224))
+    assert bound2 == "DmlExecutionProvider"
+    assert captured_calls[0][1][0] == {"device_id": 1}
+
+
+def test_index_event_media_restores_cv2_threads(tmp_path: Path, monkeypatch):
+    import cv2
+    from core import pipeline as pl
+
+    img_path = tmp_path / "p1.jpg"
+    cv2.imwrite(str(img_path), np.full((64, 64, 3), 120, dtype=np.uint8))
+
+    orig_threads = cv2.getNumThreads()
+    cv2.setNumThreads(max(2, orig_threads))
+    expected_before = cv2.getNumThreads()
+
+    class FakeApp:
+        pass
+
+    monkeypatch.setattr(pl.engine, "ensure_loaded", lambda: FakeApp())
+    monkeypatch.setattr(pl.engine, "_active_provider", "CPUExecutionProvider")
+    monkeypatch.setattr(pl.engine, "_extract_faces_from_bgr", lambda _app, _bgr: [])
+
+    try:
+        pl.index_event_media(
+            [img_path],
+            tmp_path / "cache.npz",
+            include_humans=True,
+            include_pets=False,
+        )
+        assert cv2.getNumThreads() == expected_before
+    finally:
+        cv2.setNumThreads(orig_threads)
+
+
+def test_setup_runtime_production_and_sidecar_isolation_audit(tmp_path: Path):
+    import pytest
+
+    from scripts.build_sidecar import audit_sidecar_bundle
+    from scripts.setup_runtime import _parse_base_requirements, plan_runtime_candidates
+
+    req_path = Path(__file__).resolve().parent.parent / "requirements.txt"
+    dev_pkgs, _ = _parse_base_requirements(req_path, production=False)
+    prod_pkgs, _ = _parse_base_requirements(req_path, production=True)
+    assert any(p.lower().startswith("pytest") for p in dev_pkgs)
+    assert not any(p.lower().startswith("pytest") for p in prod_pkgs)
+    assert not any(p.lower().startswith("httpx") for p in prod_pkgs)
+
+    win_arm = plan_runtime_candidates({"os_name": "Windows", "arch": "arm64", "has_nvidia": False, "has_intel": False})
+    assert [c["provider"] for c in win_arm] == ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+    # Clean macOS bundle passes
+    mac_dir = tmp_path / "mac_bundle"
+    (mac_dir / "_internal").mkdir(parents=True)
+    (mac_dir / "focal-server").write_bytes(b"bin")
+    (mac_dir / "_internal" / "libonnxruntime.dylib").write_bytes(b"dylib")
+    res_mac = audit_sidecar_bundle(mac_dir, platform_name="darwin")
+    assert res_mac["has_directml"] is False
+
+    # Leaking DirectML.dll into macOS bundle must fail
+    (mac_dir / "_internal" / "DirectML.dll").write_bytes(b"dll")
+    with pytest.raises(RuntimeError, match="Windows binary leaked"):
+        audit_sidecar_bundle(mac_dir, platform_name="darwin")
+
+    # Clean Windows bundle with DirectML passes; missing DirectML fails when expected
+    win_dir = tmp_path / "win_bundle"
+    (win_dir / "_internal").mkdir(parents=True)
+    (win_dir / "focal-server.exe").write_bytes(b"exe")
+    with pytest.raises(RuntimeError, match="Expected DirectML.dll"):
+        audit_sidecar_bundle(win_dir, platform_name="win32", expect_directml=True)
+    (win_dir / "_internal" / "DirectML.dll").write_bytes(b"dll")
+    res_win = audit_sidecar_bundle(win_dir, platform_name="win32", expect_directml=True)
+    assert res_win["has_directml"] is True
+
+    # Leaking pytest into any bundle must fail
+    (win_dir / "_internal" / "pytest").mkdir()
+    (win_dir / "_internal" / "pytest" / "__init__.py").write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Dev/test artifact leaked"):
+        audit_sidecar_bundle(win_dir, platform_name="win32", expect_directml=True)

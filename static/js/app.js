@@ -191,6 +191,7 @@
     FA.bindPeopleLightboxHandlers();
     FA.bindResultsHandlers();
     FA.bindModelsHandlers();
+    if (FA.bindRuntimeHandlers) FA.bindRuntimeHandlers();
     if (FA.bindUpdaterHandlers) FA.bindUpdaterHandlers();
     bindGlobalHandlers();
     window.addEventListener("resize", updateAllSliders);
@@ -205,6 +206,13 @@
       FA.renderActiveEventForm();
     }
     updateModelStatus(status.model);
+    if (status && status.runtime) {
+      state.runtimeStatus = status.runtime;
+      if (FA.renderUpdateWidget) FA.renderUpdateWidget();
+      if (status.runtime.active_download && status.runtime.active_download.task_id && FA.attachRuntimeDownloadStream) {
+        FA.attachRuntimeDownloadStream(status.runtime.active_download.task_id);
+      }
+    }
     if (status.models) {
       state.modelsStatus = status.models;
       if (FA.renderPetSensitivityState) FA.renderPetSensitivityState();

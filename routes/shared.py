@@ -147,6 +147,21 @@ class FolderActionPayload(BaseModel):
 class AppSettingsPayload(BaseModel):
     auto_clear_cache_on_exit: bool | None = None
     pet_reid_variant: str | None = None
+    runtime_scan_completed: bool | None = None
+    runtime_prompt_dismissed: bool | None = None
+
+
+class RuntimeDownloadPayload(BaseModel):
+    pack_id: str
+
+
+class RuntimeScanPayload(BaseModel):
+    mark_completed: bool = True
+
+
+class RuntimePromptStatePayload(BaseModel):
+    dismissed: bool | None = None
+    scan_completed: bool | None = None
 
 
 def safe_child_path(base_dir: Path, filename: str) -> Path:

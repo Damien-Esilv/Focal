@@ -45,6 +45,9 @@ INSIGHTFACE_EXTRA_DEPS = (
     "tqdm>=4.66.0",
 )
 
+# Dev/test dependencies excluded when building production desktop sidecars (`--production`)
+DEV_ONLY_PACKAGES = frozenset({"pytest", "httpx"})
+
 
 def _norm_os(sys_name: str | None = None) -> str:
     s = (sys_name or platform.system()).lower()
@@ -111,9 +114,17 @@ def _has_linux_intel_accel() -> bool:
 
 
 def _has_windows_intel_only_gpu() -> bool:
-    """Return True ONLY on Windows x64 machines with an Intel GPU and NO NVIDIA or AMD discrete GPU."""
+    """Return True ONLY on Windows x64 machines with an Intel iGPU (UHD/Iris) and NO NVIDIA, AMD, or Intel Arc GPU."""
     if os.name != "nt":
         return False
+    try:
+        if str(PROJECT_ROOT) not in sys.path:
+            sys.path.insert(0, str(PROJECT_ROOT))
+        from core.hardware import detect_windows_gpu_info
+
+        return bool(detect_windows_gpu_info().get("intel_igpu_only"))
+    except Exception:
+        pass
     try:
         proc = subprocess.run(
             [
@@ -129,10 +140,11 @@ def _has_windows_intel_only_gpu() -> bool:
         names = (proc.stdout or "").lower()
         if not names:
             return False
-        has_intel = "intel" in names
+        has_intel_igpu = "intel" in names and "arc" not in names
         has_nvidia = "nvidia" in names
         has_amd = ("amd" in names) or ("radeon" in names)
-        return has_intel and not has_nvidia and not has_amd
+        has_intel_arc = "intel" in names and "arc" in names
+        return has_intel_igpu and not has_nvidia and not has_amd and not has_intel_arc
     except Exception:
         return False
 
@@ -203,6 +215,21 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
 
     candidates: list[dict[str, Any]] = []
     if os_name == "Windows":
+        if arch == "arm64":
+            return [
+                {
+                    "packages": ["onnxruntime-directml>=1.19.0"],
+                    "optional_extra_packages": [],
+                    "provider": "DmlExecutionProvider",
+                    "label": "DirectML GPU (Windows ARM64)",
+                },
+                {
+                    "packages": ["onnxruntime>=1.19.0"],
+                    "optional_extra_packages": [],
+                    "provider": "CPUExecutionProvider",
+                    "label": "CPU (Windows ARM64)",
+                },
+            ]
         if targets.get("has_nvidia") and arch == "x86_64":
             candidates.append(
                 {
@@ -308,7 +335,7 @@ def _uninstall_conflicting_ort() -> None:
     )
 
 
-def _parse_base_requirements(req_path: Path) -> tuple[list[str], str | None]:
+def _parse_base_requirements(req_path: Path, *, production: bool = False) -> tuple[list[str], str | None]:
     """Read requirements.txt separating base packages from `insightface` and `onnxruntime`."""
     base_pkgs: list[str] = []
     insightface_spec: str | None = None
@@ -316,8 +343,18 @@ def _parse_base_requirements(req_path: Path) -> tuple[list[str], str | None]:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        pkg_name = line.split(";", 1)[0].split(">=", 1)[0].split("<=", 1)[0].split("==", 1)[0].strip().lower()
+        pkg_name = (
+            line.split(";", 1)[0]
+            .split("[", 1)[0]
+            .split(">=", 1)[0]
+            .split("<=", 1)[0]
+            .split("==", 1)[0]
+            .strip()
+            .lower()
+        )
         if pkg_name.startswith("onnxruntime"):
+            continue
+        if production and pkg_name in DEV_ONLY_PACKAGES:
             continue
         if pkg_name == "insightface":
             insightface_spec = line
@@ -326,9 +363,9 @@ def _parse_base_requirements(req_path: Path) -> tuple[list[str], str | None]:
     return base_pkgs, insightface_spec
 
 
-def install_base_dependencies() -> None:
+def install_base_dependencies(*, production: bool = False) -> None:
     """Install app + InsightFace base dependencies without pulling duplicate OpenCV or wrong ORT."""
-    base_pkgs, insightface_spec = _parse_base_requirements(REQUIREMENTS_FILE)
+    base_pkgs, insightface_spec = _parse_base_requirements(REQUIREMENTS_FILE, production=production)
     print("[Focal] Installing core application dependencies...")
     _pip(["install", "--upgrade", "pip"])
     if base_pkgs:
@@ -433,6 +470,11 @@ def install_best_runtime(*, cpu_only: bool = False) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Focal cross-platform runtime installer")
     parser.add_argument("--install-deps", action="store_true", help="Install base requirements without bloat first")
+    parser.add_argument(
+        "--production",
+        action="store_true",
+        help="Exclude dev/test packages (pytest, httpx) for lean compiled desktop sidecars",
+    )
     parser.add_argument("--cpu-only", action="store_true", help="Force CPU ONNX Runtime (e.g. CI)")
     parser.add_argument(
         "--directml",
@@ -442,7 +484,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.install_deps:
-        install_base_dependencies()
+        install_base_dependencies(production=args.production)
     if args.directml:
         _uninstall_conflicting_ort()
         _pip(["install", "onnxruntime-directml>=1.19.0"])

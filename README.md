@@ -21,7 +21,7 @@
   - **Windows (Desktop App):** `%APPDATA%\com.damienesilv.focal\`
   - **Linux (Desktop App):** `~/.local/share/com.damienesilv.focal/`
   - **Source / Browser Mode:** `<Focal folder>/data/`
-- **Zero-Config Hardware Acceleration** — Automatically detects your hardware and installs only what your machine needs: **Apple CoreML** (Apple Silicon M1–M4), **tuned CPU MLAS** (Intel Macs), **NVIDIA CUDA** or **DirectML GPU** (Windows), and **NVIDIA CUDA / AMD ROCm / Intel OpenVINO** (Linux).
+- **Zero-Config Hardware Acceleration** — Automatically detects your hardware and uses the fastest backend for your machine: **Apple CoreML** (Apple Silicon M1–M4), **tuned CPU MLAS** (Intel Macs & Linux), unified **DirectML GPU** (auto-selecting discrete NVIDIA / AMD / Intel Arc GPUs even on hybrid Optimus laptops) + **AVX-512/AVX2 CPU MLAS** on Intel iGPU Windows laptops, and dedicated **NVIDIA CUDA / AMD ROCm / Intel OpenVINO** in Source / CLI mode.
 - **Smart Group Reference Photos & 1-Click Face Picker** — Upload solo or group photos in a unified Grid/List dropzone: solo & confirmed faces act as anchors to auto-select the right person in group photos, ambiguous photos are flagged *"To confirm"* with a pre-search warning, and an interactive bounding-box modal lets you inspect or fix any selection in 1 click.
 - **Lossless EXIF GPS & Per-Camera Overnight Date Fixing** — Search any venue via OpenStreetMap Nominatim and inject GPS coordinates via `piexif` without re-encoding pixels. Fixes missing or suspect dates across overnight events (`20:00 → 05:00`) using per-camera natural sequence ordering while preserving real EXIF clock times.
 - **Instant Cache Recalculation** — Embeddings are cached per event so you can add a friend or tune sensitivity in seconds without re-downloading.
@@ -62,6 +62,18 @@ No Python, no Terminal, no coding required:
 > xattr -cr /Applications/Focal.app
 > ```
 > Then open Focal normally.
+
+### Desktop App vs. Source / CLI — Which One for Best Performance?
+
+Each compiled Desktop installer is strictly isolated per OS (no Windows libraries in macOS/Linux builds and vice-versa) and intentionally kept lightweight by **not** bundling heavy vendor runtimes like **Intel OpenVINO (~160 MB)**, **NVIDIA CUDA (~1.8 GB)**, or **AMD ROCm**:
+
+- **Use the Desktop App (recommended for most users):**
+  - **macOS (Apple Silicon & Intel):** Identical top speed (Apple CoreML / tuned CPU MLAS).
+  - **Windows:** One single lightweight `.exe` bundling `onnxruntime-directml` (~25 MB delta), which automatically accelerates discrete **NVIDIA / AMD / Intel Arc** GPUs via DirectML (including hybrid Optimus laptops) and switches to tuned **AVX-512/AVX2 CPU MLAS** on Intel iGPU laptops.
+- **Use the Source / CLI Installer (`install.bat` / `install.sh`) for absolute maximum performance:**
+  - Automatically detects your exact machine and installs **only** the dedicated accelerator it needs — **NVIDIA CUDA** (fastest on NVIDIA RTX/GTX), **AMD ROCm** (Linux AMD GPUs), or **Intel OpenVINO** (~160 MB, extra speedup on Windows/Linux Intel iGPU laptops).
+
+> **Tip:** If you want the best possible speed on an NVIDIA GPU, a Linux GPU, or an Intel iGPU laptop — **or if you ever feel face analysis is taking too long and you're unsure** — install Focal via the **Source / CLI** method below (`install.bat` / `install.sh`) instead of the compiled desktop app.
 
 ---
 
