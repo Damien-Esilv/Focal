@@ -17,7 +17,7 @@ bundled in the `insightface` wheel are used.
 Examples:
   python scripts/e2e_api_check.py --server "python scripts/run_server.py" --models-dir data/models
   python scripts/e2e_api_check.py --server src-tauri/resources/focal-server/focal-server --models-dir ...
-  python scripts/e2e_api_check.py --base-url http://127.0.0.1:1234        # already running app
+  python scripts/e2e_api_check.py --app-data-dir "%APPDATA%/com.damienesilv.focal"   # installed app
   python scripts/e2e_api_check.py --server ... --pack linux_openvino --expect-pack ok
   python scripts/e2e_api_check.py --server ... --pack linux_cuda12 --expect-pack refused
 """
@@ -343,6 +343,22 @@ class Suite:
 
     # ---- steps
 
+    def check_find_app(self) -> str:
+        """The desktop shell picks a free port: read it from the log of the installed app."""
+        log = Path(self.args.app_data_dir) / "server.log"
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 240:
+            text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+            urls = re.findall(r"Starting Focal server on (http://[\d.]+:\d+)", text)
+            if urls:
+                api = Api(urls[-1])
+                with contextlib.suppress(OSError, urllib.error.URLError):
+                    if api.raw("GET", "/api/status", timeout=30)[0] == 200:
+                        self.api = api
+                        return f"{urls[-1]} after {time.monotonic() - t0:.0f}s"
+            time.sleep(0.5)
+        raise AssertionError(f"no server found through {log}")
+
     def check_boot(self) -> str:
         st = self.status()
         code, html, _ = self.api.raw("GET", "/")
@@ -355,8 +371,31 @@ class Suite:
         hw = st["model"]["hardware"]
         self.r.metrics["hardware"] = hw
         self.r.metrics["app_version"] = st["app_version"]
+        rt = st["runtime"]
+        self.r.metrics["packs"] = {"recommended": rt["recommended_pack_id"], "visible": [p["id"] for p in rt["packs"]], "prompt": rt["show_prompt"]}
         self.r.metrics["boot_seconds"] = round(self.server.boot_seconds, 2) if self.server else None
         return f"v{st['app_version']} on {st['platform']} - {hw['summary']}"
+
+    def check_models(self) -> str:
+        """First launch: models are downloaded by Focal itself, then used."""
+        t0 = time.perf_counter()
+        installed = {m["id"]: m["installed"] for m in self.api.call("GET", "/api/models")["models"]}
+        human = next(mid for mid in installed if "buffalo" in mid)
+        if installed[human]:
+            return "already installed"
+        self.api.call("POST", "/api/models/download", {"model_ids": [human]})
+        self._wait_models([human])
+        return f"downloaded by Focal in {time.perf_counter() - t0:.0f}s"
+
+    def _wait_models(self, ids: list[str], timeout: float = 1200) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            st = self.api.call("GET", "/api/models")
+            if all(m["installed"] for m in st["models"] if m["id"] in ids):
+                return
+            assert st["active_download"], f"download stopped before the end: {[(m['id'], m['installed'], m['download_state']) for m in st['models']]}"
+            time.sleep(1)
+        raise AssertionError(f"models not installed after {timeout:.0f}s")
 
     def check_reference(self) -> str:
         for name, box in (("Zoé Élan-Ünal", FACE_ALICE), ("Bob", FACE_BOB)):
@@ -605,13 +644,7 @@ class Suite:
         cat = Image.open(Path(spec.origin).parent / "data" / "chelsea.png").convert("RGB")
         pet = self.api.call("POST", "/api/people", {"name": "Chelsea", "kind": "pet"})
         needed = self.api.call("POST", "/api/models/ensure-for-selection", {"person_ids": [pet["id"]]})
-        deadline = time.monotonic() + 1800
-        res: dict[str, Any] = {}
-        while time.monotonic() < deadline:
-            task = (needed.get("task") or {}).get("task_id")
-            if not task or not self.status()["models"].get("active_download"):
-                break
-            time.sleep(2)
+        self._wait_models(needed["missing"])
         res = self.api.upload(f"/api/people/{pet['id']}/photos", "files", [("chat.png", encode(cat, "PNG"))])
         assert not res["models_pending"], "pet models are not installed"
         assert res["added"][0]["face_count"] == 1, f"cat not found on the reference: {res['added']}"
@@ -634,7 +667,7 @@ class Suite:
     # ---- embeddings, to compare hardware back ends
 
     def embeddings(self) -> dict[str, np.ndarray]:
-        data_dir = self.server.data_dir if self.server else Path(self.args.data_dir)
+        data_dir = self.server.data_dir if self.server else Path(self.args.app_data_dir)
         npz = next((data_dir / "cache" / self.event_id).rglob("*.npz"))
         with np.load(npz, allow_pickle=True) as z:
             return {k: z[k] for k in z.files if k in ("face_embeddings", "face_file_indices", "indexed_files", "face_bboxes_norm")}
@@ -706,9 +739,13 @@ class Suite:
             self.server = Server(cmd, data_dir, Path(a.models_dir).resolve() if a.models_dir else None)
             if not r.run("server starts", lambda: f"ready in {(self._start(), self.server.boot_seconds)[1]:.1f}s"):
                 return
+        elif a.app_data_dir:
+            if not r.run("installed app starts its server", self.check_find_app):
+                return
         ok = r.run("interface and status", self.check_boot)
         if a.pack:
             ok = r.run(f"hardware pack {a.pack} ({a.expect_pack})", self.check_pack) and ok
+        ok = r.run("AI models", self.check_models) and ok
         ok = r.run("reference photos", self.check_reference) and ok
         if not ok:
             return
@@ -748,7 +785,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--server", default="", help="Command starting Focal (run_server.py or the compiled focal-server)")
     p.add_argument("--base-url", default="", help="Test an already running app instead")
-    p.add_argument("--data-dir", default="", help="Data folder of the already running app (for --save-embeddings)")
+    p.add_argument("--app-data-dir", default="", help="Test an installed desktop app: its data folder (port read from server.log)")
     p.add_argument("--models-dir", default="", help="Folder with already downloaded models (otherwise Focal downloads them)")
     p.add_argument("--group-photo", default="", help="Path to insightface's sample t1.jpg")
     p.add_argument("--work-dir", default="", help="Keep the generated files here")
@@ -764,8 +801,8 @@ def main() -> int:
     p.add_argument("--min-cosine", type=float, default=0.999)
     p.add_argument("--report", default="", help="Write a JSON report here")
     args = p.parse_args()
-    if not args.server and not args.base_url:
-        p.error("--server or --base-url is required")
+    if not (args.server or args.base_url or args.app_data_dir):
+        p.error("--server, --base-url or --app-data-dir is required")
 
     report = Report()
     work = Path(args.work_dir).resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix="focal e2e é ")).resolve()

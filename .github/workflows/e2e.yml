@@ -1,0 +1,291 @@
+name: End-to-end
+
+# Runs the REAL app (compiled exactly like a release) on every supported OS, with the real AI
+# models, driven through its API by scripts/e2e_api_check.py. release.yml requires it to pass.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FOCAL_NO_AUTO_SHUTDOWN: "1"
+  PYTHONUTF8: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  models:
+    name: AI models
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: e2e-models
+          key: focal-models-${{ hashFiles('core/model_hub.py') }}
+          enableCrossOsArchive: true
+      - uses: actions/setup-python@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.12"
+      - name: Download with Focal's own downloader
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          FOCAL_MODELS_DIR: ${{ github.workspace }}/e2e-models
+          FOCAL_DATA_DIR: ${{ runner.temp }}/focal
+        run: |
+          pip install -q -c constraints.txt requests numpy
+          python - <<'PY'
+          from core.model_hub import HUMAN_MODEL_ID, PET_DETECTOR_ID, PET_REID_BASE_ID, is_model_installed, model_manager
+          ids = [HUMAN_MODEL_ID, PET_DETECTOR_ID, PET_REID_BASE_ID]
+          model_manager.ensure_models_blocking(ids)
+          assert all(is_model_installed(i) for i in ids)
+          PY
+          du -sh e2e-models
+
+  tests:
+    name: Tests (${{ matrix.os }})
+    needs: models
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, runtime: --directml }
+          - { os: windows-11-arm, runtime: --directml }
+          - { os: ubuntu-22.04, runtime: --cpu-only }
+          - { os: ubuntu-24.04, runtime: --cpu-only }
+          - { os: macos-15, runtime: "" }
+          - { os: macos-15-intel, runtime: "" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          # The Windows app is x64 only: Windows on ARM runs it through emulation
+          architecture: ${{ startsWith(matrix.os, 'windows') && 'x64' || '' }}
+      - uses: astral-sh/setup-uv@v5
+      - name: Install (same script and versions as a release)
+        run: python scripts/setup_runtime.py --install-deps ${{ matrix.runtime }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: e2e-models
+          key: focal-models-${{ hashFiles('core/model_hub.py') }}
+          enableCrossOsArchive: true
+      - name: Unit tests
+        env:
+          FOCAL_OFFLINE_TESTS: "1"
+          FOCAL_DATA_DIR: ${{ runner.temp }}/focal-tests
+          FOCAL_E2E_MODELS_DIR: ${{ github.workspace }}/e2e-models
+        run: python -m pytest -q -rs
+
+  app:
+    name: Compiled app (${{ matrix.os }})
+    needs: models
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, runtime: --directml, exe: focal-server.exe }
+          - { os: ubuntu-22.04, runtime: --cpu-only, exe: focal-server }
+          - { os: macos-15, runtime: --cpu-only, exe: focal-server }
+          - { os: macos-15-intel, runtime: --cpu-only, exe: focal-server }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Build the sidecar exactly like release.yml
+        run: |
+          uv pip install --system --constraint constraints.txt pyinstaller
+          python scripts/setup_runtime.py --install-deps --production ${{ matrix.runtime }}
+          python scripts/build_sidecar.py
+          python -m pip list
+      - uses: actions/cache/restore@v4
+        with:
+          path: e2e-models
+          key: focal-models-${{ hashFiles('core/model_hub.py') }}
+          enableCrossOsArchive: true
+      - name: Full scenario on the compiled app
+        run: |
+          python scripts/e2e_api_check.py --server "src-tauri/resources/focal-server/${{ matrix.exe }}" \
+            --models-dir e2e-models --pets --report "report-app-${{ matrix.os }}.json" --save-embeddings "embeddings-app-${{ matrix.os }}.npz"
+      - name: Keep the compiled app for the next jobs
+        run: |
+          python -c "import insightface, pathlib, shutil; shutil.copy(pathlib.Path(insightface.__file__).parent / 'data/images/t1.jpg', 't1.jpg')"
+          tar -czf focal-server.tgz -C src-tauri/resources focal-server -C "$GITHUB_WORKSPACE" t1.jpg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: focal-server-${{ matrix.os }}
+          path: focal-server.tgz
+          compression-level: 0
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-app-${{ matrix.os }}
+          path: |
+            report-*.json
+            embeddings-*.npz
+          retention-days: 14
+
+  packs:
+    name: ${{ matrix.name }}
+    needs: app
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GitHub machines have no GPU: OpenVINO really runs (on the CPU), CUDA and ROCm must be
+          # refused cleanly and leave a working app.
+          - { name: Pack OpenVINO (Windows), os: windows-2025, app: windows-2025, pack: win_openvino, expect: ok, args: --expect-provider OpenVINOExecutionProvider }
+          - { name: Pack CUDA (Windows), os: windows-2025, app: windows-2025, pack: win_cuda12, expect: refused, args: --quick }
+          - { name: Pack OpenVINO (Linux), os: ubuntu-24.04, app: ubuntu-22.04, pack: linux_openvino, expect: ok, args: --expect-provider OpenVINOExecutionProvider }
+          - { name: Pack CUDA (Linux), os: ubuntu-24.04, app: ubuntu-22.04, pack: linux_cuda12, expect: refused, args: --quick }
+          - { name: Pack ROCm (Linux), os: ubuntu-24.04, app: ubuntu-22.04, pack: linux_rocm, expect: refused, args: --quick }
+          - { name: Windows on ARM (x64 app emulated), os: windows-11-arm, app: windows-2025, pack: "", expect: "", args: "" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: focal-server-${{ matrix.app }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: e2e-models
+          key: focal-models-${{ hashFiles('core/model_hub.py') }}
+          enableCrossOsArchive: true
+      - name: Full scenario
+        run: |
+          pip install -q -c constraints.txt numpy pillow pillow-heif
+          tar -xzf focal-server.tgz && rm focal-server.tgz
+          EXE="focal-server/focal-server"; [ "$RUNNER_OS" = "Windows" ] && EXE="$EXE.exe"
+          PACK=""; [ -n "${{ matrix.pack }}" ] && PACK="--pack ${{ matrix.pack }} --expect-pack ${{ matrix.expect }}"
+          python scripts/e2e_api_check.py --server "$EXE" --models-dir e2e-models --group-photo t1.jpg $PACK ${{ matrix.args }} \
+            --report "report-${{ matrix.os }}-${{ matrix.pack || 'app' }}.json" --save-embeddings "embeddings-${{ matrix.os }}-${{ matrix.pack || 'app' }}.npz"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.os }}-${{ matrix.pack || 'app' }}
+          path: |
+            report-*.json
+            embeddings-*.npz
+          retention-days: 14
+
+  installer:
+    name: Installer (${{ matrix.os }})
+    needs: app
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, bundles: nsis }
+          - { os: ubuntu-22.04, bundles: deb }
+          - { os: macos-15, bundles: app }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xvfb dbus-x11
+      - uses: actions/download-artifact@v4
+        with:
+          name: focal-server-${{ matrix.os }}
+      - name: Build the installer
+        env:
+          NO_STRIP: "true"
+        run: |
+          mkdir -p src-tauri/resources
+          tar -xzf focal-server.tgz -C src-tauri/resources focal-server
+          tar -xzf focal-server.tgz t1.jpg
+          npm ci
+          echo '{"bundle":{"createUpdaterArtifacts":false}}' > src-tauri/tauri.unsigned.json
+          npx tauri build --bundles ${{ matrix.bundles }} --config src-tauri/tauri.unsigned.json
+          pip install -q -c constraints.txt numpy pillow pillow-heif
+
+      - name: Install, launch, search photos, uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList "/S" -Wait
+          $dir = Join-Path $env:LOCALAPPDATA "Focal"
+          $exe = Get-ChildItem $dir -Filter *.exe | Where-Object Name -notlike "uninstall*" | Select-Object -First 1
+          if (-not $exe) { throw "Focal is not installed in $dir" }
+          Write-Host "Installed: $($exe.FullName)"
+          $app = Start-Process $exe.FullName -PassThru
+          python scripts/e2e_api_check.py --app-data-dir (Join-Path $env:APPDATA "com.damienesilv.focal") --group-photo t1.jpg --report report-installer-windows.json
+          $code = $LASTEXITCODE
+          # Closing the window must also stop the server
+          $app.CloseMainWindow() | Out-Null
+          if (-not $app.WaitForExit(20000)) { Write-Host "::warning::the window did not close by itself"; $app.Kill() }
+          Start-Sleep 3
+          $left = Get-Process focal-server -ErrorAction SilentlyContinue
+          if ($left) { Write-Host "::error::focal-server is still running after closing Focal"; $left | Stop-Process -Force; $code = 1 }
+          Start-Process (Join-Path $dir "uninstall.exe") -ArgumentList "/S" -Wait
+          Start-Sleep 8
+          if (Test-Path $exe.FullName) { Write-Host "::error::Focal is still installed after uninstalling"; $code = 1 }
+          exit $code
+
+      - name: Install, launch, search photos, uninstall (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y ./src-tauri/target/release/bundle/deb/*.deb
+          xvfb-run -a dbus-run-session focal-desktop > desktop.log 2>&1 &
+          python scripts/e2e_api_check.py --app-data-dir "$HOME/.local/share/com.damienesilv.focal" --group-photo t1.jpg --report report-installer-linux.json || { cat desktop.log; exit 1; }
+          pkill -f focal-desktop; sleep 3
+          if pgrep -f focal-server/focal-server; then echo "::error::focal-server is still running after closing Focal"; exit 1; fi
+          sudo apt-get remove -y focal
+          test ! -e /usr/bin/focal-desktop
+
+      - name: Launch and search photos (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cp -R src-tauri/target/release/bundle/macos/Focal.app /Applications/
+          open /Applications/Focal.app
+          python scripts/e2e_api_check.py --app-data-dir "$HOME/Library/Application Support/com.damienesilv.focal" --group-photo t1.jpg --report report-installer-macos.json
+          osascript -e 'tell application "Focal" to quit' || pkill -f Focal.app/Contents/MacOS
+          sleep 3
+          if pgrep -f focal-server/focal-server; then echo "::error::focal-server is still running after closing Focal"; exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-installer-${{ matrix.os }}
+          path: report-*.json
+          retention-days: 14

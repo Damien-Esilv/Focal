@@ -179,3 +179,51 @@ def test_cancel_is_immediate_and_leaves_no_thread_holding_photos(tmp_path: Path,
     leftovers = [t.name for t in threading.enumerate() if t.name.startswith("focal-decode")]
     assert not leftovers, f"threads still alive: {leftovers}"
     assert elapsed < 1.5, f"cancel took {elapsed:.1f}s"
+
+
+def test_every_dependency_install_uses_the_pinned_versions(monkeypatch) -> None:
+    """v1.5.4 was tested with numpy 1.26.4 but shipped with 2.5.5, which the OpenVINO pack does not support."""
+    import scripts.setup_runtime as setup
+
+    commands: list[list[str]] = []
+
+    def fake_run(cmd, **_kw):
+        commands.append([str(c) for c in cmd])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(setup.subprocess, "run", fake_run)
+    monkeypatch.setattr(setup, "probe_ort_provider", lambda _p: True)
+    monkeypatch.setattr(setup.sys, "argv", ["setup_runtime.py", "--install-deps", "--production", "--directml"])
+    assert setup.main() == 0
+    monkeypatch.setattr(setup.sys, "argv", ["setup_runtime.py", "--install-deps", "--cpu-only"])
+    assert setup.main() == 0
+    installs = [c for c in commands if "install" in c]
+    assert len(installs) >= 8
+    for cmd in installs:
+        assert cmd[cmd.index("--constraint") + 1] == str(PROJECT_ROOT / "constraints.txt"), cmd
+
+
+def test_pinned_versions_satisfy_the_requirements() -> None:
+    from packaging.requirements import Requirement
+
+    def parse(name: str) -> list[Requirement]:
+        lines = (PROJECT_ROOT / name).read_text(encoding="utf-8").splitlines()
+        return [Requirement(ln) for ln in lines if ln.strip() and not ln.startswith("#")]
+
+    pins = parse("constraints.txt")
+    checked = 0
+    for py in ("3.10.18", "3.11.18", "3.12.16", "3.13.18"):
+        for platform, machine in (("win32", "AMD64"), ("linux", "x86_64"), ("darwin", "arm64"), ("darwin", "x86_64")):
+            env = {"python_full_version": py, "python_version": py.rsplit(".", 1)[0], "sys_platform": platform, "platform_machine": machine}
+            pinned = {}
+            for pin in pins:
+                if pin.marker is None or pin.marker.evaluate(env):
+                    assert pin.name not in pinned, f"{pin.name} pinned twice on {env}"
+                    pinned[pin.name] = next(iter(pin.specifier)).version
+            for req in parse("requirements.txt"):
+                if req.marker is None or req.marker.evaluate(env):
+                    assert req.name in pinned, f"{req.name} is not pinned"
+                    assert req.specifier.contains(pinned[req.name]), f"{req} vs {pinned[req.name]} on {env}"
+                    checked += 1
+            assert Requirement("numpy<2.4").specifier.contains(pinned["numpy"]), "required by openvino 2025.4.1"
+    assert checked > 150

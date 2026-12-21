@@ -815,7 +815,6 @@ def test_runtime_prompt_button_parity_and_scrollable_error_toast_css():
 
 def test_rocm_flat_index_post_release_cuda_linux_order_and_vendor_pack_filtering(monkeypatch, tmp_path: Path):
     import ctypes
-    import os
     import sys
     from core import hardware as hw_mod
     from core import runtime_bootstrap as rb

@@ -20,6 +20,7 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 REQUIREMENTS_FILE = PROJECT_ROOT / "requirements.txt"
+CONSTRAINTS_FILE = PROJECT_ROOT / "constraints.txt"  # exact versions, shared by tests, installers and releases
 
 ALL_ORT_PACKAGES = (
     "onnxruntime",
@@ -309,6 +310,8 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
 
 
 def _pip(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    if args and args[0] == "install":
+        args = ["install", "--constraint", str(CONSTRAINTS_FILE), *args[1:]]
     uv_bin = shutil.which("uv")
     if uv_bin and args and args[0] in ("install", "uninstall"):
         cmd = [uv_bin, "pip", args[0], "--python", sys.executable, *args[1:]]
