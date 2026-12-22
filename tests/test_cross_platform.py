@@ -286,4 +286,30 @@ def test_real_pet_detector_loads_with_this_onnx_runtime() -> None:
     if not models or not model.is_file():
         pytest.skip("FOCAL_E2E_MODELS_DIR is not set")
     session, provider = PetEngine()._create_session(model, PET_DETECTOR_ID, (1, 3, 640, 640))
-    assert provider in ("CPUExecutionProvider", "CoreMLExecutionProvider")
+    assert provider == "CPUExecutionProvider"
+
+
+def test_previews_do_not_list_the_whole_folder_each_time(tmp_path: Path, monkeypatch) -> None:
+    from routes import shared
+
+    for sub in ("jour 1", "jour 2"):
+        (tmp_path / sub).mkdir()
+        for i in range(5):
+            (tmp_path / sub / f"{sub[-1]}_{i}.jpg").write_bytes(b"x")
+    calls = []
+    build = shared.build_local_photo_map
+    monkeypatch.setattr(shared, "build_local_photo_map", lambda folder: calls.append(folder) or build(folder))
+    monkeypatch.setattr(shared, "_photo_map_cache", None)
+    ev = {"id": "evt_preview", "source_type": "folder", "source": str(tmp_path)}
+    for i in range(5):
+        assert shared.resolve_event_photo_path(ev, f"2_{i}.jpg") == (tmp_path / "jour 2" / f"2_{i}.jpg").resolve()
+    assert len(calls) == 1
+    # a photo added, moved or deleted since is not served from the old list
+    (tmp_path / "jour 1" / "new.jpg").write_bytes(b"x")
+    (tmp_path / "jour 2" / "2_0.jpg").rename(tmp_path / "jour 1" / "2_0.jpg")
+    (tmp_path / "jour 2" / "2_1.jpg").unlink()
+    later = time.monotonic() + 3
+    monkeypatch.setattr(shared.time, "monotonic", lambda: later)
+    assert shared.resolve_event_photo_path(ev, "new.jpg") is not None
+    assert shared.resolve_event_photo_path(ev, "2_0.jpg") == (tmp_path / "jour 1" / "2_0.jpg").resolve()
+    assert shared.resolve_event_photo_path(ev, "2_1.jpg") is None

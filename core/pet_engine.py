@@ -363,13 +363,11 @@ class PetEngine:
         if "CPUExecutionProvider" not in candidates:
             candidates.append("CPUExecutionProvider")
 
-        # MegaDetector v6 INT8 uses 145 ConvInteger + 126 DynamicQuantizeLinear ops (CPU-only in ORT on
-        # DirectML/CUDA/ROCm/OpenVINO). Avoid 290x PCIe CPU<->GPU partitioning copies by running INT8
-        # detection on CoreML (unified memory) or CPU VNNI/AVX2, while FP32 Pet Re-ID uses the full GPU.
+        # MegaDetector v6 INT8 uses 145 ConvInteger + 126 DynamicQuantizeLinear ops that only exist on the CPU:
+        # any accelerator splits the model into 100+ pieces and copies data back and forth. Measured on an
+        # Apple M-series Mac: 139 ms on the CPU, 240 ms with CoreML. FP32 Pet Re-ID uses the full GPU.
         if cache_tag == PET_DETECTOR_ID:
-            candidates = [p for p in candidates if p in ("CoreMLExecutionProvider", "CPUExecutionProvider")] or [
-                "CPUExecutionProvider"
-            ]
+            candidates = ["CPUExecutionProvider"]
 
         # Honor cached DirectML-vs-CPU benchmark decision on non-discrete GPUs (matches FaceEngine)
         if (

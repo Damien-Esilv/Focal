@@ -633,6 +633,7 @@ def build_session_options(provider_name: str, hw_profile: dict[str, Any]) -> Any
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
+    opts.log_severity_level = 3  # errors only: ArcFace batches log one harmless warning per photo otherwise
     if provider_name == "OpenVINOExecutionProvider":
         # OpenVINO EP performs its own graph fusion; ORT_ENABLE_ALL injects com.microsoft
         # FusedConv/NhwcConv contrib ops & synthetic initializers that break OpenVINO compilation.

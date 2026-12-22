@@ -152,6 +152,26 @@ jobs:
             embeddings-*.npz
           retention-days: 14
 
+  directml:
+    # The machines of GitHub have no GPU and onnxruntime refuses software ones by default. This runs the
+    # real DirectML kernels on WARP, the software GPU of Windows, and compares every number with the CPU.
+    name: DirectML computation (software GPU)
+    needs: models
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache/restore@v4
+        with:
+          path: e2e-models
+          key: ${{ needs.models.outputs.key }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - run: python scripts/ci/directml_check.py --models-dir e2e-models
+
   packs:
     name: ${{ matrix.name }}
     needs: [models, app]
