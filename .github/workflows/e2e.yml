@@ -346,6 +346,13 @@ jobs:
           Start-Sleep 4
           $left = Get-Process focal-server -ErrorAction SilentlyContinue
           if ($left) { Write-Host "::error::focal-server is still running after Focal was killed"; $left | Stop-Process -Force; $code = 1 }
+          # An update starts while Focal is still closing: the installer must wait for it, not fail
+          $app = Start-Process $exe.FullName -PassThru
+          Start-Sleep 5
+          $update = Start-Process $setup.FullName -ArgumentList "/S", "/UPDATE" -PassThru
+          Start-Sleep 4
+          if ($app.HasExited) { Write-Host "::error::the installer did not wait for Focal to close"; $code = 1 } else { $app.Kill() }
+          if (-not $update.WaitForExit(180000) -or $update.ExitCode -ne 0) { Write-Host "::error::the update failed ($($update.ExitCode))"; $code = 1 }
           Start-Process (Join-Path $dir "uninstall.exe") -ArgumentList "/S" -Wait
           Start-Sleep 8
           if (Test-Path $exe.FullName) { Write-Host "::error::Focal is still installed after uninstalling"; $code = 1 }

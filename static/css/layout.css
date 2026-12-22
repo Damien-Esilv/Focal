@@ -994,6 +994,26 @@ body.has-webgl-nebula[data-active-step="1"] .step-theme-navy { background: trans
   100% { transform: translateX(320%); }
 }
 .progress-foot { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-top: 0.9rem; }
+.progress-note {
+  margin: 1rem 0 0;
+  padding-top: 0.85rem;
+  border-top: 1px solid rgba(253, 255, 238, 0.16);
+  font-size: 0.84rem;
+  line-height: 1.5;
+  text-align: left;
+  color: rgba(253, 255, 238, 0.82);
+}
+.progress-note-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  color: var(--color-aqua);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+  cursor: pointer;
+}
 .progress-msg-text {
   flex: 1;
   min-width: 0;

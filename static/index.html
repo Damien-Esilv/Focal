@@ -716,6 +716,10 @@
               <button id="btn-cancel-job" class="btn-danger-light" type="button" data-i18n="btn_cancel">Cancel</button>
             </div>
           </div>
+          <p id="progress-detail-note" class="progress-note hidden">
+            <span data-i18n="progress_detail_note">Small faces in the background?</span>
+            <button id="btn-progress-detail" class="progress-note-link" type="button" data-i18n="progress_detail_link">Open the setting</button>
+          </p>
         </div>
 
         <!-- Results Header -->
@@ -964,14 +968,14 @@
           <span class="kicker kicker-light" data-i18n="settings_modal_kicker">Preferences &amp; Storage</span>
           <h3 class="face-picker-title" id="settings-modal-title" data-i18n="settings_modal_title">Settings &amp; Local AI Models</h3>
         </div>
-        <div class="lightbox-bar-right">
-          <span id="settings-hw-badge" class="settings-total-pill hidden"></span>
-          <span id="settings-models-total" class="settings-total-pill"></span>
-          <button id="settings-modal-close" class="btn-outline-light" type="button" data-i18n="btn_close_short">Close</button>
-        </div>
+        <button id="settings-modal-close" class="btn-outline-light" type="button" data-i18n="btn_close_short">Close</button>
       </div>
 
       <div class="settings-modal-body">
+        <div class="settings-status-row">
+          <span id="settings-hw-badge" class="settings-total-pill hidden"></span>
+          <span id="settings-models-total" class="settings-total-pill"></span>
+        </div>
         <div class="settings-section">
           <div class="settings-section-head">
             <h4 class="settings-section-title" data-i18n="settings_section_storage">Temporary cache</h4>
@@ -989,6 +993,19 @@
             </span>
           </label>
           <div id="settings-cached-events-list" class="settings-cached-events"></div>
+        </div>
+
+        <div class="settings-section" id="settings-face-detail-section">
+          <div>
+            <h4 class="settings-section-title" id="face-detail-title" data-i18n="settings_section_face_detail">Face search detail</h4>
+            <p class="dark-muted settings-lead" data-i18n="settings_face_detail_desc">Photos are always recognised at full size.</p>
+          </div>
+          <select id="setting-face-detail" class="input-dark cluster-mode-select" aria-labelledby="face-detail-title">
+            <option value="standard" data-i18n="face_detail_standard">Standard</option>
+            <option value="high" data-i18n="face_detail_high">High</option>
+            <option value="max" data-i18n="face_detail_max">Maximum</option>
+          </select>
+          <span class="hint-dark" data-i18n="face_detail_hint">Applies to the next search.</span>
         </div>
 
         <div class="settings-section" id="settings-hardware-section">
@@ -1105,6 +1122,7 @@
           <ul class="guide-tip-list">
             <li data-i18n="guide_tip_refs"></li>
             <li data-i18n="guide_tip_group"></li>
+            <li data-i18n="guide_tip_face_detail"></li>
             <li data-i18n="guide_tip_burst_clock"></li>
             <li id="guide-tip-hardware" class="hidden" data-i18n="guide_tip_hardware"></li>
           </ul>

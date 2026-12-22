@@ -19,6 +19,7 @@
       const autoOn = settings.auto_clear_cache_on_exit !== false;
       if (autoClearEl) autoClearEl.checked = autoOn;
       if (modalAutoClearEl) modalAutoClearEl.checked = autoOn;
+      $("setting-face-detail").value = settings.face_search_detail || "standard";
     }
     if (!state.activeEventId || !state.events.some((e) => e.id === state.activeEventId)) {
       state.activeEventId = state.events[0] ? state.events[0].id : null;

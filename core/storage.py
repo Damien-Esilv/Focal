@@ -14,8 +14,10 @@ from typing import Any
 from core.config import (
     CACHE_DIR,
     DATA_DIR,
+    DEFAULT_FACE_SEARCH_DETAIL,
     DEFAULT_OUTPUT_DIR,
     DEFAULT_THRESHOLD,
+    FACE_SEARCH_SIZES,
     PEOPLE_DIR,
     STATE_FILE,
 )
@@ -28,6 +30,7 @@ def _default_settings() -> dict[str, Any]:
     return {
         "auto_clear_cache_on_exit": True,
         "pet_reid_variant": "base",
+        "face_search_detail": DEFAULT_FACE_SEARCH_DETAIL,
         "runtime_scan_completed": False,
         "runtime_prompt_dismissed": False,
     }
@@ -574,13 +577,19 @@ def clear_event_cache(event_id: str) -> None:
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
-def clear_all_caches() -> int:
-    """Delete all temporary cache entries in data/cache/ without touching people/ or exported folders."""
+def clear_all_caches(*, spare_kept: bool = False) -> int:
+    """
+    Delete all temporary cache entries in data/cache/ without touching people/ or exported folders.
+    With spare_kept, events whose cache the user chose to keep are left alone.
+    """
     removed = 0
+    kept = {ev["id"] for ev in load_state()["events"] if ev.get("keep_cache")} if spare_kept else set()
     if not CACHE_DIR.exists():
         return 0
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     for child in list(CACHE_DIR.iterdir()):
+        if child.name in kept:
+            continue
         if child.is_dir():
             legacy_results = child / "results.json"
             target_results = RESULTS_DIR / f"{child.name}.json"
@@ -600,6 +609,11 @@ def clear_all_caches() -> int:
     return removed
 
 
+def _face_search_detail(settings: dict[str, Any]) -> str:
+    detail = settings.get("face_search_detail")
+    return detail if detail in FACE_SEARCH_SIZES else DEFAULT_FACE_SEARCH_DETAIL
+
+
 def get_app_settings() -> dict[str, Any]:
     state = load_state()
     raw = state.get("settings") or {}
@@ -607,6 +621,7 @@ def get_app_settings() -> dict[str, Any]:
     return {
         "auto_clear_cache_on_exit": bool(raw.get("auto_clear_cache_on_exit", True)),
         "pet_reid_variant": variant if variant in ("base", "small") else "base",
+        "face_search_detail": _face_search_detail(raw),
         "runtime_scan_completed": bool(raw.get("runtime_scan_completed", False)),
         "runtime_prompt_dismissed": bool(raw.get("runtime_prompt_dismissed", False)),
     }
@@ -620,6 +635,8 @@ def update_app_settings(payload: dict[str, Any]) -> dict[str, Any]:
             settings["auto_clear_cache_on_exit"] = bool(payload["auto_clear_cache_on_exit"])
         if "pet_reid_variant" in payload and payload["pet_reid_variant"] in ("base", "small"):
             settings["pet_reid_variant"] = payload["pet_reid_variant"]
+        if payload.get("face_search_detail") in FACE_SEARCH_SIZES:
+            settings["face_search_detail"] = payload["face_search_detail"]
         if "runtime_scan_completed" in payload and payload["runtime_scan_completed"] is not None:
             settings["runtime_scan_completed"] = bool(payload["runtime_scan_completed"])
         if "runtime_prompt_dismissed" in payload and payload["runtime_prompt_dismissed"] is not None:
@@ -629,6 +646,7 @@ def update_app_settings(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "auto_clear_cache_on_exit": bool(settings.get("auto_clear_cache_on_exit", True)),
             "pet_reid_variant": variant if variant in ("base", "small") else "base",
+            "face_search_detail": _face_search_detail(settings),
             "runtime_scan_completed": bool(settings.get("runtime_scan_completed", False)),
             "runtime_prompt_dismissed": bool(settings.get("runtime_prompt_dismissed", False)),
         }
@@ -757,6 +775,8 @@ def update_event(event_id: str, payload: dict[str, Any]) -> dict[str, Any] | Non
                     }
                 if "date_config" in payload and isinstance(payload["date_config"], dict):
                     ev["date_config"] = _normalize_date_config(payload["date_config"], ev.get("id"))
+                if payload.get("keep_cache") is not None:
+                    ev["keep_cache"] = bool(payload["keep_cache"])
                 if "threshold" in payload and payload["threshold"] is not None:
                     ev["threshold"] = max(0.15, min(0.85, float(payload["threshold"])))
                 if "pet_threshold" in payload and payload["pet_threshold"] is not None:

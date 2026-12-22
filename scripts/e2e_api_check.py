@@ -539,6 +539,33 @@ class Suite:
             assert len(self.matches(again, who)) == len(self.matches(self.results, who))
         return "same results from cache"
 
+    def check_face_detail(self) -> str:
+        """Wide shot: the detailed search, on the same hardware, finds the small faces the standard one misses."""
+        folder = self.work / "plan large"
+        folder.mkdir()
+        wide = Image.new("RGB", (6000, 4000), (90, 90, 90))
+        tile = self.group.resize((750, round(750 * self.group.height / self.group.width)), Image.LANCZOS)
+        for i in range(8):
+            wide.paste(tile, (300 + 1400 * (i % 4), 700 + 1600 * (i // 4)))
+        (folder / "foule.jpg").write_bytes(encode(wide))
+        present = 8 * GROUP_FACE_COUNT
+        event = self.create_event("Plan large", folder)
+        found = {"standard": self.run_event(event)["total_faces"]}
+        try:
+            for detail in ("high", "max"):
+                self.api.call("PUT", "/api/settings", {"face_search_detail": detail})
+                job = self.api.call("POST", f"/api/events/{event}/rematch", {"force_reindex": False})
+                assert self.api.wait_job(job["job_id"], self.timeout)["status"] == "completed"
+                found[detail] = self.api.call("GET", f"/api/events/{event}/results")["results"]["total_faces"]
+        finally:
+            self.api.call("PUT", "/api/settings", {"face_search_detail": "standard"})
+        self.r.metrics["wide_shot_faces"] = found
+        assert found["standard"] < present, f"this photo no longer needs the detailed search: {found}"
+        assert found["high"] >= present - 1 and found["max"] >= present - 1, f"{present} faces present, found {found}"
+        log = self.server.log_text() if self.server else (Path(self.args.app_data_dir) / "server.log").read_text(encoding="utf-8", errors="replace")
+        assert "cannot search faces at" not in log, "the detailed search does not run on this hardware (see server.log)"
+        return f"{present} faces present, found {found}"
+
     def check_source_change(self) -> str:
         """Same search, then another folder (or a replaced file) with the same file names: no stale faces."""
         a, b = encode(portrait(self.group, FACE_ALICE)), encode(portrait(self.group, FACE_BOB))
@@ -823,6 +850,7 @@ class Suite:
             r.run("previews", self.check_previews)
             r.run("unknown people", self.check_clusters)
             r.run("second search from cache", self.check_rematch)
+            r.run("detailed face search", self.check_face_detail)
             if a.compare_embeddings:
                 r.run("same embeddings as the reference", self.check_compare)
             if a.save_embeddings:

@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from core.config import DEFAULT_FACE_SEARCH_DETAIL, FACE_SEARCH_SIZES
 from core.face_engine import (
     FaceEngine,
     engine,
@@ -62,6 +63,18 @@ def _photo_signature(path: Path) -> str:
         return ""
 
 
+def _detail_rank(detail: str) -> int:
+    return FACE_SEARCH_SIZES.get(detail, 0)
+
+
+def cache_lacks_face_detail(index_data: dict[str, Any], wanted: str) -> bool:
+    """True if a photo was searched for faces with less detail than `wanted`."""
+    count = len(index_data["indexed_files"])
+    modes = index_data.get("file_modes") or ["h"] * count
+    details = index_data.get("file_details") or [""] * count
+    return any("h" in m and _detail_rank(d) < _detail_rank(wanted) for m, d in zip(modes, details))
+
+
 def index_event_media(
     photo_paths: list[Path] | dict[str, Path],
     cache_npz: Path,
@@ -69,6 +82,7 @@ def index_event_media(
     include_humans: bool,
     include_pets: bool,
     pet_variant: str = "base",
+    face_detail: str = DEFAULT_FACE_SEARCH_DETAIL,
     force_reindex: bool = False,
     on_progress: Callable[[int, int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -157,6 +171,7 @@ def index_event_media(
     default_modes = ("h" if "human" in indexed_modes else "") + ("p" if "pet" in indexed_modes else "")
     file_signatures: list[str] = list((existing or {}).get("file_signatures") or [""] * len(indexed_files))
     file_modes: list[str] = list((existing or {}).get("file_modes") or [default_modes] * len(indexed_files))
+    file_details: list[str] = list((existing or {}).get("file_details") or [""] * len(indexed_files))
     if "pet" not in indexed_modes:
         file_modes = [m.replace("p", "") for m in file_modes]
 
@@ -181,7 +196,15 @@ def index_event_media(
         )
     for name, i in file_idx_by_name.items():
         file_signatures[i] = signatures.get(name) or file_signatures[i]
-    human_known = {name for name, i in file_idx_by_name.items() if "h" in file_modes[i]}
+    human_known = {
+        name
+        for name, i in file_idx_by_name.items()
+        if "h" in file_modes[i] and _detail_rank(file_details[i]) >= _detail_rank(face_detail)
+    }
+    # Photos searched again with more detail: their old faces stay until the new ones are known
+    old_face_count = len(face_file_indices)
+    known_file_count = len(indexed_files)
+    replaced_files: set[int] = set()
     pet_known = {name for name, i in file_idx_by_name.items() if "p" in file_modes[i]}
 
     work_items: list[tuple[str, Path, bool, bool]] = []
@@ -196,7 +219,18 @@ def index_event_media(
     if on_progress and total > 0:
         on_progress(done_count, total, "Cache loaded" if done_count else "Starting")
 
+    def _forget_replaced_faces() -> None:
+        nonlocal old_face_count
+        if not replaced_files:
+            return
+        rows = [i for i, f in enumerate(face_file_indices) if i >= old_face_count or f not in replaced_files]
+        old_face_count = sum(i < old_face_count for i in rows)
+        for col in (face_file_indices, face_embs, face_bboxes, face_bboxes_norm, face_scores, face_sharpness, face_frontality):
+            col[:] = [col[i] for i in rows]
+        replaced_files.clear()
+
     def _build_snapshot() -> dict[str, Any]:
+        _forget_replaced_faces()
         modes_out = set(indexed_modes)
         if include_humans:
             modes_out.add("human")
@@ -206,6 +240,7 @@ def index_event_media(
             "indexed_files": indexed_files,
             "file_signatures": file_signatures,
             "file_modes": file_modes,
+            "file_details": file_details,
             "indexed_modes": sorted(modes_out),
             "pet_variant": pet_variant,
             "face_file_indices": np.array(face_file_indices, dtype=np.int32),
@@ -311,10 +346,17 @@ def index_event_media(
                     indexed_files.append(photo_name)
                     file_signatures.append(signatures[photo_name])
                     file_modes.append("")
+                    file_details.append("")
                     file_idx_by_name[photo_name] = file_idx
 
                 if need_h and human_app is not None:
-                    faces = engine._extract_faces_from_bgr(human_app, bgr)
+                    if face_detail == DEFAULT_FACE_SEARCH_DETAIL:
+                        faces = engine._extract_faces_from_bgr(human_app, bgr)
+                    else:
+                        faces = engine._extract_faces_from_bgr(human_app, bgr, detail=face_detail)
+                    if file_idx < known_file_count:
+                        replaced_files.add(file_idx)
+                    file_details[file_idx] = face_detail
                     for face in faces:
                         face_file_indices.append(file_idx)
                         face_embs.append(face["embedding"])
@@ -601,6 +643,7 @@ class JobState:
         self.event_id = event_id
         self.mode = mode  # "full" | "rematch"
         self.force_reindex = force_reindex
+        self.face_detail = ""  # search detail in use; empty while unknown or when only pets are searched
         self.status = "running"  # running | completed | cancelled | error
         self.phase = "init"  # scrape | download | index | match | export | done
         self.message = "Initializing…"
@@ -621,6 +664,7 @@ class JobState:
             "mode": self.mode,
             "status": self.status,
             "phase": self.phase,
+            "face_detail": self.face_detail,
             "message": self.message,
             "message_key": self.message_key,
             "message_params": dict(self.message_params),
@@ -734,11 +778,14 @@ class PipelineManager:
             settings = get_app_settings()
             pet_variant = settings.get("pet_reid_variant", "base")
             pet_engine.set_variant(pet_variant)
+            face_detail = settings["face_search_detail"]
 
             human_people = [p for p in people if p.get("kind", "person") == "person"]
             pet_people = [p for p in people if p.get("kind") == "pet"]
             include_humans = bool(human_people)
             include_pets = bool(pet_people)
+            if include_humans:
+                job.face_detail = face_detail
 
             # Ensure ONLY models needed by selected entities are downloaded
             needed_models: list[str] = []
@@ -810,6 +857,7 @@ class PipelineManager:
                 )
                 missing_mode = (
                     (include_humans and "human" not in cached_modes)
+                    or (include_humans and index_data and cache_lacks_face_detail(index_data, face_detail))
                     or (include_pets and ("pet" not in cached_modes or cached_pet_var != pet_variant))
                 )
                 if (job.force_reindex or index_data is None or needs_bbox_refresh or missing_mode) and photo_map:
@@ -828,6 +876,7 @@ class PipelineManager:
                         include_humans=include_humans,
                         include_pets=include_pets,
                         pet_variant=pet_variant,
+                        face_detail=face_detail,
                         force_reindex=bool(job.force_reindex or needs_bbox_refresh),
                         on_progress=lambda cur, tot, name: job.update(
                             phase="index",
@@ -1047,6 +1096,7 @@ class PipelineManager:
                     include_humans=include_humans,
                     include_pets=include_pets,
                     pet_variant=pet_variant,
+                    face_detail=face_detail,
                     on_progress=lambda cur, tot, name: job.update(
                         phase="index",
                         message=f"AI analysis: {cur}/{tot} ({name})",

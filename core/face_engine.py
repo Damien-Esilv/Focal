@@ -16,7 +16,7 @@ import numpy as np
 logger = logging.getLogger("focal")
 
 from core import gpu_guard
-from core.config import DEFAULT_MODEL_NAME
+from core.config import DEFAULT_FACE_SEARCH_DETAIL, DEFAULT_MODEL_NAME, FACE_SEARCH_SIZES
 from core.hardware import (
     build_benchmark_fingerprint,
     build_session_options,
@@ -76,6 +76,28 @@ def _compute_face_sharpness(bgr: np.ndarray, bbox: list[float]) -> float:
         return 0.0
 
 
+# OpenCV works outside Python's lock: the faces of one photo are measured at the same time.
+_sharpness_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="focal-sharpness")
+
+
+def _only_new_faces(found: np.ndarray, known: np.ndarray) -> list[int]:
+    """Rows of `found` that are neither a face of `known` nor a part of one (or the reverse)."""
+    if known.shape[0] == 0:
+        return list(range(found.shape[0]))
+    top_left = np.maximum(found[:, None, :2], known[None, :, :2])
+    bottom_right = np.minimum(found[:, None, 2:4], known[None, :, 2:4])
+    shared = np.prod(np.clip(bottom_right - top_left, 0, None), axis=2)
+    areas = [np.prod(np.clip(b[:, 2:4] - b[:, :2], 1e-6, None), axis=1) for b in (found, known)]
+    covered = shared / np.minimum(areas[0][:, None], areas[1][None, :])
+    return np.flatnonzero(covered.max(axis=1) < 0.5).tolist()
+
+
+def _is_small_face(face: Any, photo: np.ndarray) -> bool:
+    """Under 40 px on the 640 px copy: the larger search places the eyes and mouth more precisely."""
+    x1, y1, x2, y2 = (float(v) for v in face.bbox[:4])
+    return max(x2 - x1, y2 - y1) * 640 / max(photo.shape[:2]) < 40
+
+
 class FaceEngine:
     """Lazy-loaded InsightFace (buffalo_l: SCRFD + ArcFace) with hardware auto-detection."""
 
@@ -87,6 +109,8 @@ class FaceEngine:
         self._loading = False
         self._error: str | None = None
         self._fallback_triggered = False
+        self._larger_search_app = None  # processor-only copy, used if the GPU cannot do the larger search
+        self._larger_search_ready: tuple[int, int] | None = None  # (app, size) that already worked once
         self._hardware = detect_hardware_profile()
         self._active_provider: str = self._hardware["primary_provider"]
         self._active_label: str = self._hardware["primary_label"]
@@ -99,6 +123,7 @@ class FaceEngine:
         """Release ONNX Runtime sessions so model files can be deleted cleanly (Windows/Linux/macOS)."""
         with self._lock:
             self._app = None
+            self._larger_search_app = None
             self._error = None
             self._fallback_triggered = False
 
@@ -430,6 +455,13 @@ class FaceEngine:
         if kpss is None:
             return self._run_with_cpu_fallback(app, bgr)
 
+        try:
+            return self._embed_faces(rec_model, bgr, bboxes, kpss)
+        except Exception:
+            return self._run_with_cpu_fallback(app, bgr)
+
+    def _embed_faces(self, rec_model: Any, bgr: np.ndarray, bboxes: np.ndarray, kpss: np.ndarray) -> list[Any]:
+        """Recognise faces already located, on the full-size photo."""
         from insightface.app.common import Face
         from insightface.utils import face_align
 
@@ -442,16 +474,13 @@ class FaceEngine:
             "DmlExecutionProvider",
             "OpenVINOExecutionProvider",
         )
-        try:
-            if sequential_only or len(crops) == 1:
-                feats = [np.asarray(rec_model.get_feat([c])[0], dtype=np.float32).flatten() for c in crops]
-            else:
-                raw_feats = rec_model.get_feat(crops)
-                feats = [np.asarray(raw_feats[i], dtype=np.float32).flatten() for i in range(len(crops))]
-            if not all(np.isfinite(f).all() for f in feats):
-                raise ValueError("the face model returned invalid numbers")
-        except Exception:
-            return self._run_with_cpu_fallback(app, bgr)
+        if sequential_only or len(crops) == 1:
+            feats = [np.asarray(rec_model.get_feat([c])[0], dtype=np.float32).flatten() for c in crops]
+        else:
+            raw_feats = rec_model.get_feat(crops)
+            feats = [np.asarray(raw_feats[i], dtype=np.float32).flatten() for i in range(len(crops))]
+        if not all(np.isfinite(f).all() for f in feats):
+            raise ValueError("the face model returned invalid numbers")
 
         results: list[Any] = []
         for i in range(bboxes.shape[0]):
@@ -459,6 +488,45 @@ class FaceEngine:
             face.embedding = feats[i]
             results.append(face)
         return results
+
+    def _add_smaller_faces(self, app: Any, bgr: np.ndarray, known: list[Any], size: int) -> list[Any]:
+        """
+        Search again on a larger copy of the photo and complete `known`, the faces of the standard search.
+        The standard search is right about large faces, the larger one about small faces.
+        """
+
+        def boxes_of(faces: list[Any]) -> np.ndarray:
+            return np.array([f.bbox for f in faces], dtype=np.float32).reshape(-1, 4)
+
+        def search(with_app: Any) -> list[Any]:
+            found, kpss = with_app.det_model.detect(bgr, input_size=(size, size), max_num=0, metric="default")
+            if found is None or found.shape[0] == 0 or kpss is None:
+                return known
+            large = [f for f in known if not _is_small_face(f, bgr)]
+            small = [f for f in known if _is_small_face(f, bgr)]
+            new = _only_new_faces(found, boxes_of(large))
+            if not new:
+                return known
+            still_unseen = _only_new_faces(boxes_of(small), found[new])
+            added = self._embed_faces(with_app.models["recognition"], bgr, found[new], kpss[new])
+            return large + added + [small[i] for i in still_unseen]
+
+        if self._larger_search_app is None:
+            try:
+                if self._larger_search_ready == (id(app), size):
+                    return search(app)
+                with gpu_guard.first_use(f"faces-{size}", self._active_provider, self._hardware):
+                    faces = search(app)
+                self._larger_search_ready = (id(app), size)
+                return faces
+            except Exception as exc:
+                if self._active_provider == "CPUExecutionProvider":
+                    raise
+                logger.warning("%s cannot search faces at %d px, using the processor: %s", self._active_provider, size, exc)
+            from insightface.app import FaceAnalysis
+
+            self._larger_search_app = self._build_cpu_app(FaceAnalysis)
+        return search(self._larger_search_app)
 
     def _run_with_cpu_fallback(self, app: Any, bgr: np.ndarray) -> list[Any]:
         """Run app.get(bgr); if a GPU/NPU/OpenVINO provider fails at runtime, hot-switch to CPU once."""
@@ -481,7 +549,9 @@ class FaceEngine:
             cpu_app = self.ensure_loaded()
             return cpu_app.get(bgr)
 
-    def _extract_faces_from_bgr(self, app, bgr: np.ndarray | None) -> list[dict[str, Any]]:
+    def _extract_faces_from_bgr(
+        self, app, bgr: np.ndarray | None, detail: str = DEFAULT_FACE_SEARCH_DETAIL
+    ) -> list[dict[str, Any]]:
         if bgr is None:
             return []
         active_app = self._app if (self._fallback_triggered and self._app is not None) else app
@@ -489,8 +559,16 @@ class FaceEngine:
         w_f = float(max(w, 1))
         h_f = float(max(h, 1))
         faces = self._detect_and_embed(active_app, bgr)
+        larger_size = FACE_SEARCH_SIZES.get(detail, 0)
+        if larger_size:
+            active_app = self._app if (self._fallback_triggered and self._app is not None) else app
+            faces = self._add_smaller_faces(active_app, bgr, faces, larger_size)
+        sharpness_of = [
+            _sharpness_pool.submit(_compute_face_sharpness, bgr, np.asarray(f.bbox, dtype=np.float32).tolist())
+            for f in faces
+        ]
         results: list[dict[str, Any]] = []
-        for f in faces:
+        for f, sharpness in zip(faces, sharpness_of):
             emb = getattr(f, "normed_embedding", None)
             if emb is None:
                 raw = getattr(f, "embedding", None)
@@ -508,7 +586,6 @@ class FaceEngine:
             y2 = max(0.0, min(1.0, bbox[3] / h_f))
             score = float(getattr(f, "det_score", 0.0))
             area = max(0.0, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
-            sharpness = _compute_face_sharpness(bgr, bbox)
             frontality = _compute_face_frontality(getattr(f, "kps", None), bbox)
             results.append(
                 {
@@ -517,7 +594,7 @@ class FaceEngine:
                     "bbox_norm": [round(x1, 5), round(y1, 5), round(x2, 5), round(y2, 5)],
                     "det_score": score,
                     "area": area,
-                    "sharpness": sharpness,
+                    "sharpness": sharpness.result(),
                     "frontality": frontality,
                 }
             )
@@ -655,7 +732,7 @@ class FaceEngine:
                     "face_bboxes": np.asarray(data["face_bboxes"], dtype=np.float32),
                     "face_scores": np.asarray(data["face_scores"], dtype=np.float32),
                 }
-                for key in ("file_signatures", "file_modes"):
+                for key in ("file_signatures", "file_modes", "file_details"):
                     if key in data and data[key].shape[0] == len(indexed_files):
                         out[key] = [str(v) for v in data[key].tolist()]
                 if "face_bboxes_norm" in data:
@@ -696,7 +773,7 @@ class FaceEngine:
             "face_bboxes": face_bboxes,
             "face_scores": face_scores,
         }
-        for key in ("file_signatures", "file_modes"):
+        for key in ("file_signatures", "file_modes", "file_details"):
             if index_data.get(key):
                 payload[key] = np.array(list(index_data[key]), dtype=str)
         if "indexed_modes" in index_data and index_data["indexed_modes"] is not None:
