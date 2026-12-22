@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 
 DIALOG_TIMEOUT = 600  # seconds: people browse their disks
+WINDOWS_MEDIA_LIBRARIES = ("mf.dll", "mfplat.dll", "mfreadwrite.dll")
+EXIT_CANNOT_RUN = 78  # known by the desktop app: starting the server again would not help
 
 
 def host_env() -> dict[str, str]:
@@ -108,3 +110,15 @@ def stop_with_parent(parent_pid: int) -> None:
         os._exit(0)
 
     threading.Thread(target=watch, name="stop-with-parent", daemon=True).start()
+
+
+def has_windows_media_libraries() -> bool:
+    """OpenCV cannot be loaded without Media Foundation, which the N editions of Windows do not have."""
+    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    return all((system32 / name).is_file() for name in WINDOWS_MEDIA_LIBRARIES)
+
+
+def show_windows_error(text: str) -> None:
+    import ctypes
+
+    ctypes.WinDLL("user32").MessageBoxW(None, text, "Focal", 0x10 | 0x10000)  # type: ignore[attr-defined]  # error icon, in front

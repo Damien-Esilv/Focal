@@ -426,3 +426,29 @@ def test_server_stops_when_the_focal_window_is_killed() -> None:
     if closed.is_alive():
         os.kill(pid, signal.SIGTERM)
         pytest.fail("the server is still running after Focal was killed")
+
+
+def test_windows_n_editions_get_an_explanation(tmp_path: Path, monkeypatch) -> None:
+    """Windows N has no Media Foundation, required by OpenCV: Focal could not start, without saying why."""
+    from core import host_process
+    from scripts import run_server
+
+    system32 = tmp_path / "System32"
+    system32.mkdir()
+    shown: list[str] = []
+    monkeypatch.setattr(host_process, "show_windows_error", shown.append)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    assert not host_process.has_windows_media_libraries()
+    assert run_server.explain_missing_media_libraries() and "Media Feature Pack" in shown[0]
+    for name in host_process.WINDOWS_MEDIA_LIBRARIES:
+        (system32 / name).write_bytes(b"")
+    assert host_process.has_windows_media_libraries()
+    assert not run_server.explain_missing_media_libraries() and len(shown) == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_this_windows_has_the_media_libraries() -> None:
+    from core.host_process import has_windows_media_libraries
+
+    assert has_windows_media_libraries()

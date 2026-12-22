@@ -27,6 +27,8 @@ fn find_free_port() -> u16 {
 enum ServerWaitOutcome {
     Ready,
     ExitedEarly,
+    /// The server explained why it cannot run on this computer: starting it again would not help
+    CannotRun,
     TimedOut,
 }
 
@@ -47,8 +49,11 @@ fn wait_for_server(app: &tauri::AppHandle, port: u16, timeout: Duration) -> Serv
         if let Some(state) = app.try_state::<SidecarState>() {
             if let Ok(mut guard) = state.0.lock() {
                 if let Some(child) = guard.as_mut() {
-                    if let Ok(Some(_status)) = child.try_wait() {
+                    if let Ok(Some(status)) = child.try_wait() {
                         *guard = None;
+                        if status.code() == Some(78) {
+                            return ServerWaitOutcome::CannotRun;
+                        }
                         return ServerWaitOutcome::ExitedEarly;
                     }
                 }
@@ -247,7 +252,7 @@ fn spawn_sidecar_and_navigate(app: &tauri::AppHandle) -> Result<(), String> {
                     let _ = win.eval("window.__focalSplashError && window.__focalSplashError();");
                 }
             }
-            ServerWaitOutcome::TimedOut => {
+            ServerWaitOutcome::CannotRun | ServerWaitOutcome::TimedOut => {
                 if let Some(win) = handle.get_webview_window("main") {
                     let _ = win.eval("window.__focalSplashError && window.__focalSplashError();");
                 }

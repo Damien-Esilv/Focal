@@ -20,7 +20,23 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from core.config import DATA_DIR, DEFAULT_PORT  # noqa: E402
+from core.host_process import EXIT_CANNOT_RUN  # noqa: E402
 from core.logging_utils import configure_runtime_logging, get_server_log_path  # noqa: E402
+
+
+def explain_missing_media_libraries() -> bool:
+    """True if Focal cannot run on this Windows edition; the person is told what to install."""
+    from core import host_process
+
+    if sys.platform != "win32" or host_process.has_windows_media_libraries():
+        return False
+    host_process.show_windows_error(
+        "Cette édition de Windows (N) n'a pas les composants multimédias nécessaires à Focal.\n"
+        "Paramètres > Fonctionnalités facultatives > Ajouter : « Media Feature Pack », puis redémarrez le PC.\n\n"
+        "This edition of Windows (N) lacks the media components Focal needs.\n"
+        "Settings > Optional features > Add: “Media Feature Pack”, then restart the PC."
+    )
+    return True
 
 
 def run_server(host: str = "127.0.0.1", port: int = DEFAULT_PORT, *, headless: bool = False) -> int:
@@ -40,6 +56,9 @@ def run_server(host: str = "127.0.0.1", port: int = DEFAULT_PORT, *, headless: b
         from core.host_process import stop_with_parent
 
         stop_with_parent(int(parent_pid))
+    if headless and explain_missing_media_libraries():
+        logger.critical("Windows Media Foundation is missing (N edition): install the Media Feature Pack")
+        return EXIT_CANNOT_RUN
     try:
         from core.runtime_bootstrap import bootstrap_active_runtime
 

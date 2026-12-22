@@ -149,6 +149,35 @@ def _should_expect_directml() -> bool:
         return False
 
 
+# Present on every Windows 10 and 11 (mf*.dll: except the N editions, see core/host_process.py)
+WINDOWS_LIBRARIES = {
+    "advapi32", "bcrypt", "bcryptprimitives", "crypt32", "d3d12", "dbghelp", "dxgi", "gdi32", "iphlpapi", "kernel32",
+    "mf", "mfplat", "mfreadwrite", "msvcrt", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "secur32",
+    "setupapi", "shell32", "shlwapi", "user32", "version", "winmm", "ws2_32", "wsock32",
+}  # fmt: skip
+
+
+def missing_windows_libraries(root: Path) -> dict[str, str]:
+    """
+    DLLs needed by the app that are neither in it nor part of Windows, with a file that needs each one. The machines
+    that build and test Focal have Visual Studio, so they cannot notice a missing Visual C++ library; a new PC would.
+    """
+    import pefile  # installed with PyInstaller on Windows
+
+    files = [p for p in root.rglob("*") if p.suffix.lower() in (".dll", ".pyd", ".exe")]
+    known = {p.name.lower() for p in files} | {f"{name}.dll" for name in WINDOWS_LIBRARIES}
+    missing: dict[str, str] = {}
+    for path in files:
+        pe = pefile.PE(str(path), fast_load=True)
+        pe.parse_data_directories([pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"], pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"]])
+        for entry in [*getattr(pe, "DIRECTORY_ENTRY_IMPORT", []), *getattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT", [])]:
+            name = entry.dll.decode("ascii", "replace").lower()
+            if name not in known and not name.startswith(("api-ms-win-", "ext-ms-")):
+                missing[name] = path.name
+        pe.close()
+    return missing
+
+
 def merge_linked_libraries(internal: Path) -> int:
     """
     Linux: PyInstaller links `_internal/libx.so` to `_internal/<package>.libs/libx.so`, and Tauri copies both files
@@ -251,6 +280,11 @@ def build_sidecar() -> Path:
     final_exe = RESOURCES_DIR / f"focal-server{ext}"
     if sys.platform != "win32":
         os.chmod(final_exe, 0o755)
+
+    if sys.platform == "win32":
+        missing = missing_windows_libraries(RESOURCES_DIR)
+        if missing:
+            raise RuntimeError(f"The app would not start on a new PC, these libraries are missing: {missing}")
 
     audit = audit_sidecar_bundle(RESOURCES_DIR, expect_directml=_should_expect_directml())
     print(
