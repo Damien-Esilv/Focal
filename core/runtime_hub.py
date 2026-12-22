@@ -20,7 +20,7 @@ import requests
 
 logger = logging.getLogger("focal")
 
-from core.hardware import detect_hardware_profile, provider_label
+from core.hardware import detect_hardware_profile, has_linux_rocm_libraries, provider_label
 from core.runtime_bootstrap import (
     ACTIVE_FILE_NAME,
     COMPLETE_MARKER,
@@ -257,8 +257,10 @@ def _recommend_packs_for_hw(hw: dict[str, Any], catalog: dict[str, dict[str, Any
     os_name = hw.get("os_name")
     adapters_l = [str(a).lower() for a in (hw.get("gpu_adapters") or [])]
     active_gpu_l = str(hw.get("active_gpu_name") or "").lower()
-    has_nvidia = any("nvidia" in a or "geforce" in a or "rtx" in a or "gtx" in a for a in adapters_l) or (
-        "nvidia" in active_gpu_l or "geforce" in active_gpu_l or "rtx" in active_gpu_l or "gtx" in active_gpu_l
+    has_nvidia = any(
+        token in name
+        for name in (*adapters_l, active_gpu_l)
+        for token in ("nvidia", "geforce", "quadro", "tesla", "rtx", "gtx")
     )
     has_amd = any("amd" in a or "radeon" in a for a in adapters_l) or (
         "amd" in active_gpu_l or "radeon" in active_gpu_l
@@ -280,7 +282,7 @@ def _recommend_packs_for_hw(hw: dict[str, Any], catalog: dict[str, dict[str, Any
         return None, ([WIN_OPENVINO_ID] if WIN_OPENVINO_ID in catalog else [])
 
     if os_name == "Linux":
-        has_rocm = has_amd and Path("/dev/kfd").exists()
+        has_rocm = has_amd and Path("/dev/kfd").exists() and has_linux_rocm_libraries()
         if has_nvidia and LINUX_CUDA12_ID in catalog:
             return LINUX_CUDA12_ID, [LINUX_CUDA12_ID]
         if has_rocm and LINUX_ROCM_ID in catalog:

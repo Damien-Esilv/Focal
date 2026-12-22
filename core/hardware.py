@@ -5,6 +5,7 @@ import ctypes
 import json
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -245,7 +246,11 @@ def classify_windows_adapters(adapters: list[dict[str, Any]]) -> dict[str, Any]:
             discrete.append((vram, 3, ad))
         elif is_amd:
             is_known_amd_igpu = any(tok in nl for tok in amd_igpu_tokens)
-            if any(tok in nl for tok in amd_discrete_tokens) or (vram >= 1024 and not is_known_amd_igpu):
+            # "RX Vega 3" to "RX Vega 11" are inside Ryzen CPUs, "RX Vega 56/64" are graphics cards
+            is_ryzen_vega = re.search(r"\bvega (3|6|7|8|9|10|11)\b", nl) is not None
+            if not is_ryzen_vega and (
+                any(tok in nl for tok in amd_discrete_tokens) or (vram >= 1024 and not is_known_amd_igpu)
+            ):
                 discrete.append((vram, 2, ad))
             else:
                 amd_igpus.append(ad)
@@ -437,6 +442,15 @@ def detect_windows_gpu_info() -> dict[str, Any]:
         return classify_windows_adapters([])
 
     return classify_windows_adapters(winreg_adapters)
+
+
+def has_linux_rocm_libraries(root: Path = Path("/")) -> bool:
+    """
+    True if ROCm itself is installed. /dev/kfd only means that the kernel sees an AMD GPU: without the ROCm
+    libraries, `onnxruntime-rocm` cannot load (libMIOpen.so.1 not found).
+    """
+    patterns = ("opt/rocm*/lib/libMIOpen.so*", "usr/lib/*/libMIOpen.so*", "usr/lib64/libMIOpen.so*", "usr/lib/libMIOpen.so*")
+    return any(next(root.glob(p), None) is not None for p in patterns)
 
 
 def detect_linux_gpu_info() -> dict[str, Any]:

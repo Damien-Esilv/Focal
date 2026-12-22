@@ -239,6 +239,8 @@ def index_event_media(
         if include_pets:
             active_providers.append(pet_engine.active_provider)
         is_cpu_inference = bool(active_providers) and all(p == "CPUExecutionProvider" for p in active_providers)
+        if include_pets and getattr(pet_engine, "detector_provider", "") == "CPUExecutionProvider":
+            is_cpu_inference = True  # the pet detector fills the CPU even when faces run on the GPU
         prev_cv2_threads: int | None = None
         if is_cpu_inference:
             workers = 1 if phys_cores <= 4 else 2

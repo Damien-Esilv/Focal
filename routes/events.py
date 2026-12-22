@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import re
@@ -11,7 +12,7 @@ import threading
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
@@ -19,6 +20,7 @@ from fastapi.responses import StreamingResponse
 
 from core.config import ALL_MEDIA_EXTS, CACHE_DIR
 from core.geo_exif import geocode_place, scan_camera_models
+from core.host_process import NoDialogProgram, host_env, powershell_quote, run_linux_dialog, run_powershell
 from core.media_loader import inspect_zip_images
 from core.pipeline import pipeline
 from core.scraper import collect_local_images, probe_gallery_url
@@ -43,6 +45,7 @@ from routes.shared import (
 )
 
 router = APIRouter()
+logger = logging.getLogger("focal")
 
 
 @router.get("/api/events")
@@ -321,6 +324,17 @@ async def api_upload_zip(file: UploadFile = File(...)) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+def _dialog_result(run_dialog: Callable[..., str], *args: Any, **kwargs: Any) -> dict[str, Any]:
+    try:
+        chosen = run_dialog(*args, **kwargs)
+    except NoDialogProgram as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("File dialog failed: %s", exc)
+        chosen = ""
+    return {"cancelled": not chosen, "path": chosen or None}
+
+
 @router.post("/api/pick-source")
 def api_pick_source(prompt: str = Query("Choose a folder or ZIP archive")) -> dict[str, Any]:
     """Unified native OS picker accepting EITHER a local photo folder OR a .zip archive in one dialog."""
@@ -354,7 +368,7 @@ def api_pick_source(prompt: str = Query("Choose a folder or ZIP archive")) -> di
         ps_script = (
             "Add-Type -AssemblyName System.Windows.Forms; "
             "$f = New-Object System.Windows.Forms.OpenFileDialog; "
-            f"$f.Title = '{safe_prompt}'; "
+            f"$f.Title = {powershell_quote(prompt)}; "
             "$f.ValidateNames = $false; "
             "$f.CheckFileExists = $false; "
             "$f.CheckPathExists = $true; "
@@ -365,22 +379,10 @@ def api_pick_source(prompt: str = Query("Choose a folder or ZIP archive")) -> di
             "  else { Write-Output ([System.IO.Path]::GetDirectoryName($f.FileName)) } "
             "}"
         )
-        try:
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            chosen = (proc.stdout or "").strip()
-            if proc.returncode == 0 and chosen:
-                return {"cancelled": False, "path": chosen}
-        except Exception:
-            pass
-        return {"cancelled": True, "path": None}
+        return _dialog_result(run_powershell, ps_script)
 
     # Linux fallback
-    return api_pick_folder(prompt=safe_prompt)
+    return api_pick_folder(prompt=prompt)
 
 
 @router.post("/api/pick-zip")
@@ -401,48 +403,13 @@ def api_pick_zip(prompt: str = Query("Choose a ZIP archive")) -> dict[str, Any]:
         ps_script = (
             "Add-Type -AssemblyName System.Windows.Forms; "
             "$f = New-Object System.Windows.Forms.OpenFileDialog; "
-            f"$f.Title = '{safe_prompt}'; "
+            f"$f.Title = {powershell_quote(prompt)}; "
             "$f.Filter = 'ZIP archives (*.zip)|*.zip'; "
             "if ($f.ShowDialog() -eq 'OK') { Write-Output $f.FileName }"
         )
-        try:
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            chosen = proc.stdout.strip()
-            if proc.returncode == 0 and chosen:
-                return {"cancelled": False, "path": chosen}
-        except Exception:
-            pass
-        return {"cancelled": True, "path": None}
+        return _dialog_result(run_powershell, ps_script)
 
-    try:
-        proc = subprocess.run(
-            ["zenity", "--file-selection", "--file-filter=ZIP archives | *.zip", f"--title={safe_prompt}"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        chosen = proc.stdout.strip()
-        if proc.returncode == 0 and chosen:
-            return {"cancelled": False, "path": chosen}
-    except Exception:
-        try:
-            import tkinter as tk
-            from tkinter import filedialog
-
-            root = tk.Tk()
-            root.withdraw()
-            chosen = filedialog.askopenfilename(title=safe_prompt, filetypes=[("ZIP archives", "*.zip")])
-            root.destroy()
-            if chosen:
-                return {"cancelled": False, "path": chosen}
-        except Exception:
-            pass
-    return {"cancelled": True, "path": None}
+    return _dialog_result(run_linux_dialog, prompt, zip_file=True)
 
 
 @router.post("/api/pick-folder")
@@ -463,48 +430,13 @@ def api_pick_folder(prompt: str = Query("Choose a folder")) -> dict[str, Any]:
         ps_script = (
             "Add-Type -AssemblyName System.Windows.Forms; "
             "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
-            f"$f.Description = '{safe_prompt}'; "
+            f"$f.Description = {powershell_quote(prompt)}; "
             "$f.ShowNewFolderButton = $true; "
             "if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }"
         )
-        try:
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            chosen = proc.stdout.strip()
-            if proc.returncode == 0 and chosen:
-                return {"cancelled": False, "path": chosen}
-        except Exception:
-            pass
-        return {"cancelled": True, "path": None}
+        return _dialog_result(run_powershell, ps_script)
 
-    try:
-        proc = subprocess.run(
-            ["zenity", "--file-selection", "--directory", f"--title={safe_prompt}"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        chosen = proc.stdout.strip()
-        if proc.returncode == 0 and chosen:
-            return {"cancelled": False, "path": chosen}
-    except Exception:
-        try:
-            import tkinter as tk
-            from tkinter import filedialog
-
-            root = tk.Tk()
-            root.withdraw()
-            chosen = filedialog.askdirectory(title=safe_prompt)
-            root.destroy()
-            if chosen:
-                return {"cancelled": False, "path": chosen}
-        except Exception:
-            pass
-    return {"cancelled": True, "path": None}
+    return _dialog_result(run_linux_dialog, prompt)
 
 
 def _open_folder_windows_foreground(target: Path) -> None:
@@ -600,7 +532,7 @@ def api_open_folder(payload: FolderActionPayload) -> dict[str, Any]:
     elif sys.platform == "win32":
         _open_folder_windows_foreground(target)
     else:
-        subprocess.Popen(["xdg-open", str(target)])
+        subprocess.Popen(["xdg-open", str(target)], env=host_env())
     return {"opened": str(target)}
 
 

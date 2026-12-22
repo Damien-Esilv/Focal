@@ -252,11 +252,25 @@ def activate_runtime_pack_dir(
     return finder
 
 
-def _is_pid_running(pid: int) -> bool:
+def is_pid_running(pid: int) -> bool:
     if pid <= 0:
         return False
     if pid == os.getpid():
         return True
+    if sys.platform == "win32":
+        # os.kill(pid, 0) is not a harmless check on Windows: signal 0 is CTRL_C_EVENT
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            handle = kernel32.OpenProcess(0x1000 | 0x00100000, False, pid)  # QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+            if not handle:
+                return ctypes.get_last_error() == 5  # type: ignore[attr-defined]  # access denied: it exists
+            try:
+                return kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) == 0x102  # WAIT_TIMEOUT: still running
+            finally:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+        except (AttributeError, OSError):
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -326,7 +340,7 @@ def bootstrap_active_runtime(runtime_dir: Path | None = None) -> dict[str, Any]:
             prev = json.loads(attempt_path.read_text(encoding="utf-8"))
             prev_pid = int(prev.get("pid") or 0)
             prev_pack = str(prev.get("pack_id") or "")
-            if prev_pack == pack_id and not _is_pid_running(prev_pid):
+            if prev_pack == pack_id and not is_pid_running(prev_pid):
                 active_path.unlink(missing_ok=True)
                 attempt_path.unlink(missing_ok=True)
                 return _reset_bootstrap_state(fallback_reason="boot_crash_rollback")

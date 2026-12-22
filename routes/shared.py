@@ -165,7 +165,7 @@ class RuntimePromptStatePayload(BaseModel):
 
 
 def safe_child_path(base_dir: Path, filename: str) -> Path:
-    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
         raise HTTPException(status_code=400, detail="Nom de fichier invalide.")
     resolved = (base_dir / filename).resolve()
     if resolved.parent != base_dir.resolve():

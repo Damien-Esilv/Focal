@@ -11,6 +11,7 @@ import numpy as np
 
 logger = logging.getLogger("focal")
 
+from core import gpu_guard
 from core.config import CACHE_DIR, DEFAULT_PET_REID_VARIANT
 from core.face_engine import (
     FaceEngine,
@@ -307,6 +308,7 @@ class PetEngine:
         self._hardware = detect_hardware_profile()
         self._active_provider: str = self._hardware["primary_provider"]
         self._active_label: str = self._hardware["primary_label"]
+        self._detector_provider = "CPUExecutionProvider"
 
     @property
     def variant(self) -> str:
@@ -327,6 +329,11 @@ class PetEngine:
     @property
     def active_provider(self) -> str:
         return self._active_provider
+
+    @property
+    def detector_provider(self) -> str:
+        """The detector usually stays on the CPU, even when the rest runs on the GPU."""
+        return self._detector_provider
 
     def unload(self) -> None:
         with self._lock:
@@ -390,25 +397,26 @@ class PetEngine:
                 prov_opts.append(opt)
 
             try:
-                try:
-                    sess = ort.InferenceSession(
-                        str(model_path),
-                        sess_options=so,
-                        providers=cand_provs,
-                        provider_options=prov_opts,
-                    )
-                except Exception as exc:
-                    if "ConvInteger" not in str(exc):
-                        raise
-                    logger.info("ONNX Runtime %s cannot run signed ConvInteger weights: converting them", ort.__version__)
-                    sess = ort.InferenceSession(
-                        convert_int8_conv_weights(model_path),
-                        sess_options=so,
-                        providers=cand_provs,
-                        provider_options=prov_opts,
-                    )
-                inp_name = sess.get_inputs()[0].name
-                sess.run(None, {inp_name: np.zeros(dummy_shape, dtype=np.float32)})
+                with gpu_guard.first_use(cache_tag, cand, self._hardware):
+                    try:
+                        sess = ort.InferenceSession(
+                            str(model_path),
+                            sess_options=so,
+                            providers=cand_provs,
+                            provider_options=prov_opts,
+                        )
+                    except Exception as exc:
+                        if "ConvInteger" not in str(exc):
+                            raise
+                        logger.info("ONNX Runtime %s cannot run signed ConvInteger weights: converting them", ort.__version__)
+                        sess = ort.InferenceSession(
+                            convert_int8_conv_weights(model_path),
+                            sess_options=so,
+                            providers=cand_provs,
+                            provider_options=prov_opts,
+                        )
+                    inp_name = sess.get_inputs()[0].name
+                    sess.run(None, {inp_name: np.zeros(dummy_shape, dtype=np.float32)})
                 bound = sess.get_providers()
                 bound_primary = str(bound[0]) if bound else cand
                 if cand != "CPUExecutionProvider" and bound_primary == "CPUExecutionProvider" and idx < len(candidates) - 1:
@@ -418,6 +426,7 @@ class PetEngine:
                 last_exc = exc
                 if cand == "CPUExecutionProvider":
                     raise
+                logger.warning("PetEngine cannot use %s, trying the next provider: %s", cand, exc)
         if last_exc is not None:
             raise last_exc
         raise RuntimeError(f"Unable to load ONNX model: {model_path}")
@@ -445,6 +454,7 @@ class PetEngine:
                 if self._det_sess is None:
                     det_sess, det_prov = self._create_session(det_path, PET_DETECTOR_ID, (1, 3, 640, 640))
                     self._det_sess = det_sess
+                    self._detector_provider = det_prov
                 else:
                     det_prov = self._active_provider
 

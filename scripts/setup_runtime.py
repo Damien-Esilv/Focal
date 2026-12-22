@@ -91,11 +91,11 @@ def _has_nvidia_gpu() -> bool:
 
 
 def _has_linux_rocm() -> bool:
-    return (
-        Path("/dev/kfd").exists()
-        or Path("/opt/rocm").exists()
-        or shutil.which("rocminfo") is not None
-    )
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from core.hardware import has_linux_rocm_libraries
+
+    return has_linux_rocm_libraries()
 
 
 def _has_linux_intel_accel() -> bool:
