@@ -7,13 +7,13 @@
 
 ---
 
-**Focal** lets you paste any online photo gallery link, public Cloud Drive link (**Google Drive, iCloud Shared Albums, OneDrive, Dropbox, Google Photos**), or local folder, drop a few reference photos of yourself and your friends, and automatically export every full-resolution photo where each person (or pet) appears into dedicated folders — completely locally on your machine.
+**Focal** lets you paste any online photo gallery link, public Cloud Drive link (**Google Drive, iCloud Shared Albums, Dropbox, Google Photos**), or local folder, drop a few reference photos of yourself and your friends, and automatically export every full-resolution photo where each person (or pet) appears into dedicated folders — completely locally on your machine.
 
 ## Highlights
 
 - **Native Desktop App (Zero Python Required)** — Available as a standalone installer for **macOS (Apple Silicon & Intel)**, **Windows**, and **Linux** via [GitHub Releases](https://github.com/Damien-Esilv/Focal/releases), powered by a fast Tauri v2 shell and an embedded `--onedir` backend that starts in ~1–2 seconds and exits cleanly when closed.
 - **100% Local & Private** — Runs strictly on `127.0.0.1` using **InsightFace (`buffalo_l`)** for human faces and on-demand **MegaDetector v6 + `open-noodle/pet-recognition`** for pets via ONNX Runtime. Reference photos never leave your computer.
-- **Public Cloud Drives & Full-Resolution Galleries** — Automatically resolves public **Google Drive, iCloud Shared Albums, OneDrive, Dropbox, and Google Photos** links, and upgrades WordPress (`-scaled`/`-WxH`), Jetpack, Squarespace, Shopify, Cloudinary, and Imgix URLs to original full-resolution files with intact EXIF metadata.
+- **Public Cloud Drives & Full-Resolution Galleries** — Automatically resolves public **Google Drive, iCloud Shared Albums, Dropbox, Google Photos, and Pixieset** links (OneDrive: download the folder as a `.zip` and use it as the source), and upgrades WordPress (`-scaled`/`-WxH`), Jetpack, Squarespace, Shopify, Cloudinary, and Imgix URLs to original full-resolution files with intact EXIF metadata.
 - **Individual Pet Recognition (Dogs, Cats, Rabbits & More)** — Switch a profile to **Animal** in Step 2 to track individual pets, boosted by optional **collar color cues** and **linked owner co-occurrence**.
 - **Built-in Settings, Model Manager & Automatic Updates** — Open the **☰ menu → Settings & AI Models** anytime to manage disk usage, choose between `Pet Re-ID Base` (recommended) and `Small` (lighter), or download/delete models with live progress (auto-downloads the face model on first launch). Automatic GitHub Releases update detection notifies you in the top bar.
 - **Unified Single-Folder Local Storage** — All app data (database, people, photo cache, logs, and AI models) lives inside **one single folder** (automatically removed when checking *"Delete the application data"* in the Windows uninstaller):
@@ -120,7 +120,7 @@ Focal/
 │   ├── config.py                 # Single source of truth for app constants & unified DATA_DIR paths
 │   ├── logging_utils.py          # Centralized runtime & crash logging
 │   ├── updater.py                # GitHub Releases update checker
-│   ├── cloud_sources.py          # Public Cloud Drive resolvers (Google Drive, iCloud, OneDrive, Dropbox, Google Photos)
+│   ├── cloud_sources.py          # Public Cloud Drive resolvers (Google Drive, iCloud, Dropbox, Google Photos)
 │   ├── hardware.py               # Auto-detection (Apple CoreML, CUDA, DirectML, ROCm, CPU)
 │   ├── model_hub.py              # On-demand AI model catalog, HTTP Range resumable downloader & disk manager
 │   ├── storage.py                # Local JSON state & per-event cache

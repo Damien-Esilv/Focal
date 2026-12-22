@@ -210,7 +210,8 @@
 
 .settings-modal-header {
   flex-shrink: 0;
-  padding: 0.82rem 1.45rem 0.75rem;
+  flex-wrap: nowrap;
+  padding: 0.6rem 1.45rem;
   background: rgba(3, 27, 54, 0.98);
   border-bottom: 1px solid var(--border-dark);
 }
@@ -220,7 +221,7 @@
 .settings-modal-header .face-picker-title {
   font-size: 1.2rem;
   line-height: 1.15;
-  margin-top: 0.05rem;
+  margin: 0.05rem 0 0;
 }
 
 .settings-modal-body {
@@ -234,7 +235,27 @@
   gap: 1.2rem;
 }
 
-.settings-modal-body > .settings-section:first-child {
+#settings-modal-close {
+  flex-shrink: 0;
+}
+
+/* Hardware in use and disk space: scrolls with the content so the fixed header stays one thin band */
+.settings-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.45rem;
+}
+.settings-status-row .settings-total-pill {
+  height: 30px;
+  min-height: 30px;
+  max-width: 100%;
+  padding: 0 0.8rem;
+  font-size: 0.76rem;
+}
+
+.settings-modal-body > .settings-section:first-child,
+.settings-status-row + .settings-section {
   padding-top: 0;
   border-top: none;
 }
@@ -375,6 +396,23 @@
 .settings-cached-meta {
   font-size: 0.76rem;
   color: var(--color-aqua);
+}
+
+.settings-cached-kept {
+  font-size: 0.76rem;
+  color: rgba(253, 255, 238, 0.72);
+}
+
+.settings-cached-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 0.5rem;
+}
+
+.settings-modal-content .settings-keep-btn[aria-pressed="true"] {
+  color: var(--color-aqua);
+  background: rgba(182, 255, 255, 0.16);
+  border-color: rgba(182, 255, 255, 0.42);
 }
 
 .settings-cached-empty {

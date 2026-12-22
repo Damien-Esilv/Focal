@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 import threading
 import zipfile
@@ -26,6 +27,15 @@ _GDRIVE_FOLDER_RE = re.compile(r"/drive/(?:u/\d+/)?folders/([A-Za-z0-9_-]{10,})"
 _GDRIVE_FILE_RE = re.compile(r"/file/d/([A-Za-z0-9_-]{10,})")
 _GDRIVE_EMBED_ENTRY_RE = re.compile(r'id="entry-([A-Za-z0-9_-]{10,})"')
 _ICLOUD_TOKEN_RE = re.compile(r"sharedalbum/#([A-Za-z0-9]+)", re.I)
+# Albums shared since iOS 27, and "Copy iCloud Link" shares
+_ICLOUD_ALBUM_RE = re.compile(
+    r"(?:photos\.icloud\.com/shared/album/|share\.icloud\.com/photos/|icloud\.com/photos/#/?)([A-Za-z0-9_-]{16,})", re.I
+)
+_ICLOUD_PHOTOS_API = "/database/1/com.apple.photos.cloud/production"
+# Google answers short links with an empty page when the client claims to be a full Chrome
+_GPHOTOS_USER_AGENT = "Mozilla/5.0 (compatible; Focal)"
+_GPHOTOS_DATA_RE = re.compile(r"key: 'ds:1'.*?data:(.*?), sideChannel", re.S)
+_MAX_CLOUD_PAGES = 200
 _GPHOTOS_IMG_RE = re.compile(
     r'"(https://lh3\.googleusercontent\.com/(?:pw/|p/)?[A-Za-z0-9_-]{30,})"(?:,\s*(\d+),\s*(\d+))?'
 )
@@ -50,6 +60,8 @@ def detect_cloud_provider(url: str) -> str | None:
             return "google_drive"
     if host in ("www.icloud.com", "icloud.com") and "sharedalbum" in path.lower():
         return "icloud_shared"
+    if _ICLOUD_ALBUM_RE.search(s) and host in ("photos.icloud.com", "share.icloud.com", "www.icloud.com", "icloud.com"):
+        return "icloud_photos"
     if host in ("1drv.ms", "onedrive.live.com", "www.onedrive.live.com") or host.endswith(".sharepoint.com"):
         return "onedrive"
     if host in ("www.dropbox.com", "dropbox.com") and any(
@@ -175,7 +187,7 @@ def _resolve_google_drive(
     seen_file_ids: set[str] = set()
     suggested_title: str | None = None
 
-    for fid in target_folder_ids:
+    for fid in target_folder_ids:  # grows while nested folders are found
         embed_url = f"https://drive.google.com/embeddedfolderview?id={fid}#list"
         resp = session.get(embed_url, timeout=timeout, allow_redirects=True)
         if resp.status_code in (401, 403) or "accounts.google.com" in (resp.url or "").lower():
@@ -209,6 +221,12 @@ def _resolve_google_drive(
             )
         if fid == folder_id:
             all_subfolders = subs
+        elif subgalleries:
+            # A chosen folder is scanned with everything it contains
+            for sub in subs:
+                sid = _extract_gdrive_folder_id(sub["url"])
+                if sid and sid not in target_folder_ids and len(target_folder_ids) < _MAX_CLOUD_PAGES:
+                    target_folder_ids.append(sid)
 
     # If root folder only contains subfolders and caller did not pass explicit subgalleries, include them during scrape
     reason = None if (all_urls or all_subfolders) else "no_photos"
@@ -317,6 +335,87 @@ def _resolve_icloud_shared(url: str, session: requests.Session, *, timeout: int 
     return urls, probe
 
 
+def _resolve_icloud_photos(url: str, session: requests.Session, *, timeout: int = 15) -> tuple[list[str], dict[str, Any]]:
+    """Public album of iCloud Photos: original files (HEIC/JPEG) with their date and GPS."""
+
+    def failed(reason: str, status: int = 200) -> tuple[list[str], dict[str, Any]]:
+        return [], _base_cloud_probe(url, provider="icloud_photos", status_code=status, access_reason=reason)
+
+    match = _ICLOUD_ALBUM_RE.search(url)
+    if not match:
+        return failed("no_photos")
+    resp = session.post(
+        f"https://ckdatabasews.icloud.com{_ICLOUD_PHOTOS_API}/public/records/resolve",
+        json={"shortGUIDs": [{"value": match.group(1)}]},
+        timeout=timeout,
+    )
+    if resp.status_code >= 400:
+        return failed("no_photos", resp.status_code)
+    share = (resp.json().get("results") or [{}])[0]
+    if share.get("serverErrorCode"):
+        return failed("no_photos", 404)
+    access = share.get("anonymousPublicAccess") or {}
+    if not access.get("token") or not access.get("databasePartition") or not share.get("zoneID"):
+        return failed("cloud_auth_required", 403)
+
+    records: list[dict[str, Any]] = []
+    sync_token: str | None = None
+    for _ in range(_MAX_CLOUD_PAGES):
+        zone: dict[str, Any] = {"zoneID": share["zoneID"], "resultsLimit": 200}
+        if sync_token:
+            zone["syncToken"] = sync_token
+        page = session.post(
+            f"{access['databasePartition'].rstrip('/')}{_ICLOUD_PHOTOS_API}/shared/changes/zone",
+            params={"publicAccessAuthToken": access["token"], "remapEnums": "true"},
+            json={"zones": [zone]},
+            timeout=timeout,
+        )
+        page.raise_for_status()
+        result = (page.json().get("zones") or [{}])[0]
+        records += result.get("records") or []
+        next_token = result.get("syncToken")
+        if not result.get("moreComing") or not next_token or next_token == sync_token:
+            break
+        sync_token = next_token
+
+    def value(record: dict[str, Any], field: str) -> Any:
+        return ((record.get("fields") or {}).get(field) or {}).get("value")
+
+    masters = {r.get("recordName"): r for r in records if r.get("recordType") == "CPLMaster" and not r.get("deleted")}
+    photos: list[tuple[int, str]] = []
+    for asset in records:
+        if asset.get("recordType") != "CPLAsset" or asset.get("deleted") or value(asset, "isDeleted"):
+            continue
+        master = masters.get((value(asset, "masterRef") or {}).get("recordName"))
+        if master is None or value(master, "dataClassType") == 2:  # 2 = video
+            continue
+        try:
+            name = base64.b64decode(value(master, "filenameEnc") or "").decode("utf-8")
+        except ValueError:
+            name = ""
+        stem = Path(name).stem or f"icloud_{len(photos) + 1:04d}"
+        # The original first; Apple's JPEG when the original is a format Focal does not download (RAW, TIFF)
+        for record, field in ((master, "resOriginal"), (asset, "resJPEGFull"), (master, "resJPEGFull"), (master, "resJPEGMed")):
+            ext = {"public.jpeg": ".jpg", "public.heic": ".heic", "public.heif": ".heif", "public.png": ".png",
+                   "org.webmproject.webp": ".webp", "public.avif": ".avif"}.get(value(record, f"{field}FileType") or "")
+            download = (value(record, f"{field}Res") or {}).get("downloadURL")
+            if ext and download:
+                filename = f"{stem}{ext}"
+                link = download.replace("${f}", quote(filename))
+                photos.append((int(value(asset, "assetDate") or 0), _attach_name_hint(link, filename)))
+                break
+    photos.sort(key=lambda item: item[0])
+    urls = [link for _, link in photos]
+    title = value(share.get("share") or {}, "cloudkit.title")
+    return urls, _base_cloud_probe(
+        url,
+        provider="icloud_photos",
+        photo_count=len(urls),
+        access_reason=None if urls else "no_photos",
+        suggested_title=str(title).strip()[:80] or None if title else None,
+    )
+
+
 def _onedrive_share_token(url: str) -> str:
     b64 = base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii").rstrip("=")
     return f"u!{b64}"
@@ -337,7 +436,8 @@ def _resolve_onedrive(
     api_url = f"https://api.onedrive.com/v1.0/shares/{token}/root/children?top=1000"
     resp = session.get(api_url, timeout=timeout)
     if resp.status_code in (401, 403):
-        return [], _base_cloud_probe(url, provider="onedrive", status_code=resp.status_code, access_reason="cloud_auth_required")
+        # Microsoft now refuses this API without an account, even for public links
+        return [], _base_cloud_probe(url, provider="onedrive", status_code=resp.status_code, access_reason="onedrive_blocked")
     if resp.status_code >= 400:
         return [], _base_cloud_probe(url, provider="onedrive", status_code=resp.status_code, access_reason="no_photos")
 
@@ -401,8 +501,42 @@ def _resolve_dropbox(url: str, session: requests.Session, *, timeout: int = 15) 
     )
 
 
+def _google_photos_next_pages(html: str, page_url: str, session: requests.Session, *, timeout: int) -> list[str]:
+    match = _GPHOTOS_DATA_RE.search(html)
+    parsed = urlparse(page_url)
+    album_id = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+    key = (parse_qs(parsed.query).get("key") or [None])[0]
+    if not match or not key:
+        return []
+    try:
+        token = json.loads(match.group(1))[2]
+    except (ValueError, IndexError, TypeError):
+        return []
+    urls: list[str] = []
+    seen_tokens: set[str] = set()
+    while token and token not in seen_tokens and len(seen_tokens) < _MAX_CLOUD_PAGES:
+        seen_tokens.add(token)
+        call = json.dumps([[["snAcKc", json.dumps([album_id, token, None, key]), None, "generic"]]])
+        resp = session.post(
+            "https://photos.google.com/_/PhotosUi/data/batchexecute",
+            params={"rpcids": "snAcKc"},
+            data={"f.req": call},
+            headers={"User-Agent": _GPHOTOS_USER_AGENT},
+            timeout=timeout,
+        )
+        # Stopping here would present part of the album as the whole album
+        resp.raise_for_status()
+        line = next((ln for ln in resp.text.splitlines() if '"snAcKc"' in ln), None)
+        if line is None:
+            raise requests.RequestException("Google Photos: unexpected answer while listing the album")
+        data = json.loads(json.loads(line)[0][2])
+        urls += [item[1][0] for item in data[1] or []]
+        token = data[2] if len(data) > 2 else None
+    return urls
+
+
 def _resolve_google_photos(url: str, session: requests.Session, *, timeout: int = 15) -> tuple[list[str], dict[str, Any]]:
-    resp = session.get(url, timeout=timeout, allow_redirects=True)
+    resp = session.get(url, timeout=timeout, allow_redirects=True, headers={"User-Agent": _GPHOTOS_USER_AGENT})
     if resp.status_code in (401, 403) or "accounts.google.com" in (resp.url or "").lower():
         return [], _base_cloud_probe(url, provider="google_photos", status_code=resp.status_code, access_reason="cloud_auth_required")
     if resp.status_code >= 400:
@@ -422,6 +556,13 @@ def _resolve_google_photos(url: str, session: requests.Session, *, timeout: int 
         seen.add(base_url)
         short = hashlib.sha1(base_url.encode("utf-8")).hexdigest()[:8]
         urls.append(_attach_name_hint(f"{base_url}=d", f"gphotos_{len(urls) + 1:04d}_{short}.jpg"))
+
+    # The page only holds the first 300 photos: ask for the rest the way it does when scrolling
+    for base_url in _google_photos_next_pages(resp.text, resp.url or url, session, timeout=timeout):
+        if base_url not in seen:
+            seen.add(base_url)
+            short = hashlib.sha1(base_url.encode("utf-8")).hexdigest()[:8]
+            urls.append(_attach_name_hint(f"{base_url}=d", f"gphotos_{len(urls) + 1:04d}_{short}.jpg"))
 
     probe = _base_cloud_probe(
         resp.url or url,
@@ -452,6 +593,8 @@ def resolve_cloud_source(
             return _resolve_google_drive(url, sess, timeout=timeout, subgalleries=subgalleries)
         if provider == "icloud_shared":
             return _resolve_icloud_shared(url, sess, timeout=timeout)
+        if provider == "icloud_photos":
+            return _resolve_icloud_photos(url, sess, timeout=timeout)
         if provider == "onedrive":
             return _resolve_onedrive(url, sess, timeout=timeout, subgalleries=subgalleries)
         if provider == "dropbox":

@@ -139,6 +139,8 @@ def _run_url_probe(target_url: str, access_code: str | None = None) -> dict[str,
         error_code = "wrong_password"
     elif probe.get("access_reason") == "cloud_auth_required":
         error_code = "cloud_auth_required"
+    elif probe.get("access_reason") == "onedrive_blocked":
+        error_code = "onedrive_blocked"
     elif probe.get("access_reason") == "no_photos" and not probe.get("needs_access_code"):
         error_code = "no_photos"
 

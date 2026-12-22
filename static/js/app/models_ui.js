@@ -204,10 +204,28 @@
         <div class="settings-cached-info">
           <span class="settings-cached-name">${window.FFComponents.escapeHtml(ev.name)}</span>
           <span class="settings-cached-meta">${window.FFComponents.escapeHtml(t("settings_cached_event_meta", { photos: cs.cached_photos || 0, mb: Number(cs.size_mb || 0).toFixed(1) }))}</span>
+          ${ev.keep_cache ? `<span class="settings-cached-kept">${window.FFComponents.escapeHtml(t("settings_cache_kept"))}</span>` : ""}
         </div>
-        <button type="button" class="btn-danger-light settings-action-btn">${window.FFComponents.escapeHtml(t("btn_clear_one_cache"))}</button>
+        <div class="settings-cached-actions">
+          <button type="button" class="btn-outline-light settings-action-btn settings-keep-btn" aria-pressed="${ev.keep_cache ? "true" : "false"}" title="${window.FFComponents.escapeHtml(t("title_keep_cache"))}">${window.FFComponents.escapeHtml(t(ev.keep_cache ? "btn_cache_kept" : "btn_keep_cache"))}</button>
+          <button type="button" class="btn-danger-light settings-action-btn settings-clear-btn">${window.FFComponents.escapeHtml(t("btn_clear_one_cache"))}</button>
+        </div>
       `;
-      row.querySelector("button").addEventListener("click", async () => {
+      row.querySelector(".settings-keep-btn").addEventListener("click", async () => {
+        try {
+          await api(`/api/events/${ev.id}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ keep_cache: !ev.keep_cache }),
+          });
+          ev.keep_cache = !ev.keep_cache;
+          renderCachedEventsSection();
+          showToast(t("toast_settings_saved"));
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      row.querySelector(".settings-clear-btn").addEventListener("click", async () => {
         if (!(await FA.confirmDialog(t("confirm_clear_cache")))) return;
         await api(`/api/events/${ev.id}/cache`, { method: "DELETE" });
         await FA.refreshAll();

@@ -648,6 +648,7 @@
     if (code === "timeout") return t("probe_err_timeout");
     if (code === "http_error") return t("probe_err_http", { status: probe.status_code || probe.error || "?" });
     if (code === "cloud_auth_required") return t("probe_err_cloud_auth");
+    if (code === "onedrive_blocked") return t("probe_err_onedrive");
     if (code === "no_photos") return t("probe_err_no_photos");
     return t("probe_err_unreachable", { detail: probe.error || "" }).trim();
   }

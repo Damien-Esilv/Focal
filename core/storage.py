@@ -574,13 +574,19 @@ def clear_event_cache(event_id: str) -> None:
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
-def clear_all_caches() -> int:
-    """Delete all temporary cache entries in data/cache/ without touching people/ or exported folders."""
+def clear_all_caches(*, spare_kept: bool = False) -> int:
+    """
+    Delete all temporary cache entries in data/cache/ without touching people/ or exported folders.
+    With spare_kept, events whose cache the user chose to keep are left alone.
+    """
     removed = 0
+    kept = {ev["id"] for ev in load_state()["events"] if ev.get("keep_cache")} if spare_kept else set()
     if not CACHE_DIR.exists():
         return 0
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     for child in list(CACHE_DIR.iterdir()):
+        if child.name in kept:
+            continue
         if child.is_dir():
             legacy_results = child / "results.json"
             target_results = RESULTS_DIR / f"{child.name}.json"
@@ -757,6 +763,8 @@ def update_event(event_id: str, payload: dict[str, Any]) -> dict[str, Any] | Non
                     }
                 if "date_config" in payload and isinstance(payload["date_config"], dict):
                     ev["date_config"] = _normalize_date_config(payload["date_config"], ev.get("id"))
+                if payload.get("keep_cache") is not None:
+                    ev["keep_cache"] = bool(payload["keep_cache"])
                 if "threshold" in payload and payload["threshold"] is not None:
                     ev["threshold"] = max(0.15, min(0.85, float(payload["threshold"])))
                 if "pet_threshold" in payload and payload["pet_threshold"] is not None:

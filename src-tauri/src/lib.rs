@@ -1,13 +1,18 @@
 use serde::Serialize;
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_updater::UpdaterExt;
 
 struct SidecarState(Mutex<Option<Child>>);
+
+/// Port of the running server, to ask it to stop
+static SERVER_PORT: AtomicU16 = AtomicU16::new(0);
 
 #[derive(Clone, Serialize)]
 struct UpdateProgressPayload {
@@ -141,6 +146,33 @@ fn terminate_sidecar(app: &tauri::AppHandle) {
     }
 }
 
+/// The user closes Focal: let the server clear the cache if the settings say so, then stop.
+/// Killing it, as an update does, leaves the cache in place.
+fn stop_sidecar_and_clear_cache(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<SidecarState>() else { return };
+    // Taken out of the state first, otherwise keep_server_alive would start it again
+    let Some(mut child) = state.0.lock().ok().and_then(|mut guard| guard.take()) else { return };
+    let port = SERVER_PORT.load(Ordering::Relaxed);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let asked = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).and_then(|mut stream| {
+        write!(stream, "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        // Closing without reading the answer could cancel the request
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        std::io::Read::read(&mut stream, &mut [0u8; 256])
+    });
+    if asked.is_ok() {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn spawn_sidecar_process(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
     terminate_sidecar(app);
     let bin = resolve_server_binary(app)?;
@@ -171,6 +203,7 @@ fn spawn_sidecar_process(app: &tauri::AppHandle, port: u16) -> Result<(), String
         .spawn()
         .map_err(|e| format!("Failed to spawn focal-server ({}): {e}", bin.display()))?;
 
+    SERVER_PORT.store(port, Ordering::Relaxed);
     if let Some(state) = app.try_state::<SidecarState>() {
         if let Ok(mut guard) = state.0.lock() {
             *guard = Some(child);
@@ -318,11 +351,14 @@ pub fn run() {
             event: WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed,
             ..
         } => {
-            terminate_sidecar(app_handle);
+            if let Some(win) = app_handle.get_webview_window("main") {
+                let _ = win.hide(); // clearing a large cache takes a few seconds
+            }
+            stop_sidecar_and_clear_cache(app_handle);
             app_handle.exit(0);
         }
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {
-            terminate_sidecar(app_handle);
+            stop_sidecar_and_clear_cache(app_handle);
         }
         _ => {}
     });

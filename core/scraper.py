@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import threading
 import time
@@ -80,6 +81,12 @@ def _safe_urljoin(base_url: str, raw: str | None) -> str | None:
         return full
     except (ValueError, TypeError):
         return None
+
+
+def _document_base_url(soup: BeautifulSoup, page_url: str) -> str:
+    """Address that relative links start from: the page's <base href> when it has one, as in a browser."""
+    base = soup.find("base", href=True)
+    return (_safe_urljoin(page_url, base["href"]) if base else None) or page_url
 
 
 def _safe_urlparse(url: str):
@@ -202,6 +209,7 @@ def _extract_variants_and_urls(
 ) -> tuple[list[str], list[dict[str, Any]]]:
     if soup is None:
         soup = BeautifulSoup(html, "html.parser")
+    page_url = _document_base_url(soup, page_url)
     seen: set[str] = set()
     urls: list[str] = []
     # Track per-photo variants when a site offers multiple resolutions
@@ -503,6 +511,7 @@ def extract_subgalleries(
     base_host = (base_parsed.netloc or "").lower()
     base_canon = _canonical_page_url(page_url)
     base_path = (base_parsed.path or "/").rstrip("/") or "/"
+    link_base = _document_base_url(soup, page_url)
 
     results: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
@@ -517,7 +526,7 @@ def extract_subgalleries(
         if any(tok in cls_str for tok in ("next", "prev", "page-numbers", "envira-gallery-link", "fancybox", "glightbox", "lightbox")):
             continue
 
-        full = _safe_urljoin(page_url, href)
+        full = _safe_urljoin(link_base, href)
         if not full:
             continue
         parsed = _safe_urlparse(full)
@@ -819,6 +828,10 @@ def probe_gallery_url(page_url: str, access_code: str | None = None, timeout: in
         return cloud_probe
     session, resp, info = _fetch_with_optional_unlock(page_url, access_code=access_code, timeout=timeout)
     session.close()
+    if "PixiesetClient.init(" in resp.text:
+        total = re.search(r"'collectionPhotoCount':(\d+)", resp.text)
+        if total and int(total.group(1)):
+            info.update(photo_count=int(total.group(1)), needs_access_code=False, access_reason=None, quality_choices=[], subgalleries=[])
     result = {
         "final_url": resp.url,
         "status_code": resp.status_code,
@@ -842,9 +855,54 @@ def probe_gallery_url(page_url: str, access_code: str | None = None, timeout: in
     return result
 
 
+def _gallery_path(path: str) -> str:
+    """Path without its page number: on a blog, "next" may lead to the next article, so to another event."""
+    return re.sub(r"/(?:(?:page[/_-]?|start-)?\d{1,4}(?:\.\w+)?|index\d*\.\w+)/?$", "", path, flags=re.I).rstrip("/")
+
+
+_PIXIESET_CONFIG_RE = re.compile(r"PixiesetClient\.init\((\{.*?\})\)", re.S)
+
+
+def _pixieset_photo_urls(html: str, page_url: str, session: requests.Session, timeout: int, max_photos: int = 5000) -> list[str]:
+    """Photos of a Pixieset collection: its page only holds the cover and loads the rest 8 at a time."""
+    config = _PIXIESET_CONFIG_RE.search(html)
+    if not config or not (urlparse(page_url).hostname or "").endswith(".pixieset.com"):
+        return []
+
+    def option(name: str) -> str:
+        m = re.search(rf"'{name}':(?:'([^']*)'|(\d+))", config.group(1))
+        raw = (m.group(1) or m.group(2) or "") if m else ""
+        return re.sub(r"\\x([0-9A-Fa-f]{2})", lambda h: chr(int(h.group(1), 16)), raw)
+
+    slugs = re.findall(r"'slug':'([^']+)'", config.group(1)) or [option("currentGallery")]
+    urls: list[str] = []
+    for slug in dict.fromkeys(re.sub(r"\\x([0-9A-Fa-f]{2})", lambda h: chr(int(h.group(1), 16)), s) for s in slugs):
+        page = 1
+        while slug and len(urls) < max_photos:
+            resp = session.get(
+                urljoin(page_url, "/client/loadphotos/"),
+                params={"cuk": option("collectionUrlKey"), "cid": option("collectionId"), "gs": slug, "fk": "", "page": page},
+                headers={"X-Requested-With": "XMLHttpRequest", "Referer": page_url},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            photos = json.loads(data.get("content") or "[]")
+            for photo in photos:
+                best = next((photo[k] for k in ("pathXxlarge", "pathXlarge", "pathLarge", "pathMedium") if photo.get(k)), None)
+                if best:
+                    name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(photo.get("name") or ""))
+                    urls.append(urljoin(page_url, best) + (f"#focal_name={name}" if name else ""))
+            if not photos or data.get("isLastPage"):
+                break
+            page += 1
+    return urls
+
+
 def _find_next_page_url(html: str, current_url: str, root_url: str) -> str | None:
     soup = BeautifulSoup(html, "html.parser")
     root_parsed = urlparse(root_url)
+    link_base = _document_base_url(soup, current_url)
     for sel in (
         "a[rel='next'][href]",
         "a.next.page-numbers[href]",
@@ -855,9 +913,11 @@ def _find_next_page_url(html: str, current_url: str, root_url: str) -> str | Non
         link = soup.select_one(sel)
         if not link or not link.get("href"):
             continue
-        nxt = urljoin(current_url, link["href"].strip())
+        nxt = urljoin(link_base, link["href"].strip())
         nxt_parsed = urlparse(nxt)
-        if nxt_parsed.netloc == root_parsed.netloc and nxt != current_url:
+        if nxt_parsed.netloc != urlparse(current_url).netloc or nxt == current_url:
+            continue
+        if _gallery_path(nxt_parsed.path) in (_gallery_path(root_parsed.path), _gallery_path(urlparse(current_url).path)):
             return nxt
     return None
 
@@ -883,6 +943,13 @@ def _paginate_single_gallery(
     else:
         cur_html = initial_html
         cur_url = initial_url
+
+    pixieset = _pixieset_photo_urls(cur_html, cur_url, session, timeout)
+    if pixieset:
+        fresh = [u for u in dict.fromkeys(pixieset) if u not in seen_urls]
+        seen_urls.update(fresh)
+        all_urls.extend(fresh)
+        return
 
     seen_pages: set[str] = {cur_url}
     for _ in range(max_pages):
@@ -1146,6 +1213,10 @@ def get_original_url_candidates(url: str) -> list[str]:
             if qs.get("format") != ["original"]:
                 qs["format"] = ["original"]
                 _add(urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, urlencode(qs, doseq=True), "")))
+
+        # Wix -> the uploaded file, before /v1/fill/w_...,blur_2/
+        if host == "static.wixstatic.com" and "/v1/" in path:
+            _add(urlunparse((parsed.scheme, parsed.netloc, path.split("/v1/", 1)[0], "", "", "")))
 
         # 5. Shopify CDN -> remove _800x / _large suffix
         if "cdn.shopify.com" in host and _SHOPIFY_SIZE_RE.search(path):

@@ -84,7 +84,7 @@ _SHUTDOWN_GRACE_SEC = 8.0
 def _cleanup_cache_if_enabled() -> bool:
     try:
         if get_app_settings().get("auto_clear_cache_on_exit", True):
-            clear_all_caches()
+            clear_all_caches(spare_kept=True)
             return True
     except Exception:
         pass
@@ -93,6 +93,9 @@ def _cleanup_cache_if_enabled() -> bool:
 
 def _trigger_shutdown() -> None:
     _cleanup_cache_if_enabled()
+    if os.environ.get("FOCAL_NO_AUTO_SHUTDOWN") == "1":
+        # Desktop app: its window is still connected, and a normal stop would wait for it to disconnect
+        os._exit(0)
     try:
         os.kill(os.getpid(), signal.SIGTERM)
     except Exception:

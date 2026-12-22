@@ -80,6 +80,7 @@ class EventUpdatePayload(BaseModel):
     probe_warning: str | None = None
     access_code: str | None = None
     selected_person_ids: list[str] | None = None
+    keep_cache: bool | None = None
 
 
 class ProbePayload(BaseModel):
