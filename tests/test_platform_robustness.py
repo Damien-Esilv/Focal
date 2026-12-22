@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -313,6 +315,61 @@ def test_faulty_gpu_gives_the_same_faces_as_the_cpu(data_dir: Path, monkeypatch,
             assert float(g["embedding"] @ w["embedding"]) > 0.999
 
 
+@pytest.mark.parametrize("fault", ["refuses to load", "fails on the first photo", "wrong numbers", "NaN", "NaN later", "healthy"])
+def test_faulty_gpu_gives_the_same_pets_as_the_cpu(data_dir: Path, monkeypatch, fault: str) -> None:
+    models = Path(os.environ.get("FOCAL_E2E_MODELS_DIR", ""))
+    if not (models / "pet_detector").is_dir() or not (models / "pet_reid_base").is_dir():
+        pytest.skip("FOCAL_E2E_MODELS_DIR is not set or has no pet model")
+    data = pytest.importorskip("skimage.data")
+    import onnxruntime as ort
+
+    from core import pet_engine as pe
+
+    specs = {
+        pe.PET_DETECTOR_ID: {"required_files": [models / "pet_detector" / "mdv6-yolov9c-int8.onnx"]},
+        pe.pet_reid_id_for_variant("base"): {"required_files": [models / "pet_reid_base" / "model.onnx"]},
+    }
+    monkeypatch.setattr(pe, "is_model_installed", lambda _id: True)
+    monkeypatch.setattr(pe, "get_model_specs", lambda: specs)
+    cat = data.chelsea()[:, :, ::-1].copy()
+
+    reference = pe.PetEngine("base")
+    reference._hardware = {**reference._hardware, "providers": ["CPUExecutionProvider"]}
+    want = reference.extract_pets_from_bgr(cat)
+    assert len(want) == 1
+
+    build = ort.InferenceSession
+
+    def fake_session(model, sess_options=None, providers=None, provider_options=None, **_kw):
+        if not providers or providers[0] != DML:
+            return build(model, sess_options=sess_options, providers=providers, provider_options=provider_options)
+        if fault == "refuses to load":
+            raise RuntimeError("887A0004: The specified device interface is not supported (DXGI_ERROR_UNSUPPORTED)")
+        # already runs twice while loading: warm-up, then comparison with the CPU
+        session = _Session(
+            build(model, providers=["CPUExecutionProvider"]),
+            fail_at=3 if fault == "fails on the first photo" else 0,
+            spoil={"wrong numbers": 1.0, "NaN": float("nan")}.get(fault, 0.0),
+        )
+        if fault == "NaN later":
+            run = session.run
+
+            def later(*args, **kwargs):
+                out = run(*args, **kwargs)
+                return [np.asarray(o) * np.nan for o in out] if session.calls >= 3 else out
+
+            session.run = later
+        return session
+
+    monkeypatch.setattr(ort, "InferenceSession", fake_session)
+    engine = pe.PetEngine("base")
+    engine._hardware = {**engine._hardware, **HW, "providers": [DML, "CPUExecutionProvider"], "gpu_class": "discrete_gpu"}
+    got = engine.extract_pets_from_bgr(cat)
+    assert engine.active_provider == (DML if fault == "healthy" else "CPUExecutionProvider")
+    assert len(got) == 1
+    assert float(got[0]["embedding"] @ want[0]["embedding"]) > 0.999
+
+
 def test_photos_are_decoded_gently_while_pets_are_detected_on_the_cpu(tmp_path: Path, monkeypatch) -> None:
     import threading
 
@@ -346,3 +403,26 @@ def test_photos_are_decoded_gently_while_pets_are_detected_on_the_cpu(tmp_path: 
         pl.index_event_media(photos, tmp_path / f"{provider}.npz", include_humans=True, include_pets=True)
         assert 0 < len(names) <= most
     assert len(names) > 2
+
+
+def test_server_stops_when_the_focal_window_is_killed() -> None:
+    """Task Manager, a crash or the end of a Linux session kill Focal without closing its window."""
+    server = (
+        "import os, sys, time; from core.host_process import stop_with_parent; stop_with_parent(int(sys.argv[1]));"
+        " print(os.getpid(), flush=True); time.sleep(60)"
+    )
+    window = f"import os, subprocess, sys; subprocess.Popen([sys.executable, '-c', {server!r}, str(os.getpid())]).wait()"
+    app = subprocess.Popen([sys.executable, "-c", window], stdout=subprocess.PIPE, text=True, cwd=PROJECT_ROOT)
+    assert app.stdout
+    pid = int(app.stdout.readline())
+    # the server shares this pipe: it closes when the server is gone
+    closed = threading.Thread(target=app.stdout.read, daemon=True)
+    closed.start()
+    closed.join(1.5)
+    assert closed.is_alive(), "the server must keep running while Focal is open"
+    app.kill()
+    app.wait()
+    closed.join(8)
+    if closed.is_alive():
+        os.kill(pid, signal.SIGTERM)
+        pytest.fail("the server is still running after Focal was killed")

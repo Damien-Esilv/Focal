@@ -644,6 +644,28 @@ class Suite:
         assert len(self.matches(again, "A")) == len(self.matches(self.results, "A")), "results lost after a crash"
         return f"restarted in {self.server.boot_seconds:.1f}s, data intact"
 
+    def check_app_recovers(self) -> str:
+        """The server dies while the window is open (e.g. graphics driver crash): the app must restart it."""
+        before = self.api.call("GET", "/api/people")
+        pid_file = Path(self.args.app_data_dir) / "server.pid"
+        old_pid = int(pid_file.read_text(encoding="utf-8"))
+        t0 = time.monotonic()
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/PID", str(old_pid)], check=True, capture_output=True)
+        else:
+            os.kill(old_pid, signal.SIGKILL)
+        while time.monotonic() - t0 < 120:
+            with contextlib.suppress(OSError, ValueError):
+                if int(pid_file.read_text(encoding="utf-8")) != old_pid:
+                    break
+            time.sleep(0.2)
+        else:
+            raise AssertionError("the app did not restart its server")
+        self.check_find_app()
+        after = self.api.call("GET", "/api/people")
+        assert [p["id"] for p in after] == [p["id"] for p in before], "people lost"
+        return f"server restarted by the app in {time.monotonic() - t0:.1f}s, data intact"
+
     def check_pets(self) -> str:
         """Cat detection + re-identification (chelsea.png is a CC0 picture bundled with scikit-image)."""
         spec = importlib.util.find_spec("skimage")
@@ -666,8 +688,8 @@ class Suite:
         return f"cat found on {len(found)}/2 photos, none on the group photo - {self.status()['pet_model'].get('active_provider')}"
 
     def check_no_crash_in_log(self) -> str:
-        assert self.server
-        text = self.server.log_text()
+        log = Path(self.args.app_data_dir) / "server.log"
+        text = self.server.log_text() if self.server else log.read_text(encoding="utf-8", errors="replace")
         assert "Traceback (most recent call last)" not in text, "traceback in server.log:\n" + text[text.index("Traceback") :][:1800]
         return f"{len(text.splitlines())} log lines, no traceback"
 
@@ -781,6 +803,9 @@ class Suite:
                 r.run("crash and restart", self.check_restart)
             if a.pack and a.expect_pack == "ok":
                 r.run("pack removal", self.check_pack_removal)
+        if a.app_data_dir:
+            r.run("server killed while the app is open", self.check_app_recovers)
+        if self.server or a.app_data_dir:
             r.run("server log", self.check_no_crash_in_log)
 
     def _start(self) -> None:

@@ -287,6 +287,15 @@ jobs:
           Start-Sleep 3
           $left = Get-Process focal-server -ErrorAction SilentlyContinue
           if ($left) { Write-Host "::error::focal-server is still running after closing Focal"; $left | Stop-Process -Force; $code = 1 }
+          # So must "End task" in the Task Manager, otherwise the next update cannot replace the files
+          $app = Start-Process $exe.FullName -PassThru
+          for ($i = 0; $i -lt 60 -and -not (Get-Process focal-server -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+          Start-Sleep 5
+          if (-not (Get-Process focal-server -ErrorAction SilentlyContinue)) { Write-Host "::error::Focal did not start again"; $code = 1 }
+          $app.Kill()
+          Start-Sleep 4
+          $left = Get-Process focal-server -ErrorAction SilentlyContinue
+          if ($left) { Write-Host "::error::focal-server is still running after Focal was killed"; $left | Stop-Process -Force; $code = 1 }
           Start-Process (Join-Path $dir "uninstall.exe") -ArgumentList "/S" -Wait
           Start-Sleep 8
           if (Test-Path $exe.FullName) { Write-Host "::error::Focal is still installed after uninstalling"; $code = 1 }

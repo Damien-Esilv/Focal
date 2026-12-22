@@ -5,6 +5,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 DIALOG_TIMEOUT = 600  # seconds: people browse their disks
@@ -72,3 +74,37 @@ def run_linux_dialog(title: str, *, zip_file: bool = False) -> str:
             proc = subprocess.run([exe, *commands[name]], capture_output=True, timeout=DIALOG_TIMEOUT, env=host_env())
             return os.fsdecode(proc.stdout).rstrip("\n") if proc.returncode == 0 else ""
     raise NoDialogProgram("No file dialog found. Install “zenity” (or “kdialog”), or paste the folder path in the field.")
+
+
+def stop_with_parent(parent_pid: int) -> None:
+    """
+    Stop this server when the process of the Focal window disappears without closing it (Task Manager,
+    crash, end of a Linux session). Left alone, it kept its memory and, on Windows, blocked updates.
+    """
+    from core.runtime_bootstrap import is_pid_running
+
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x00100000, False, parent_pid)  # SYNCHRONIZE; also keeps the pid from being reused
+
+        def wait() -> None:
+            if handle:
+                kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0xFFFFFFFF)  # INFINITE
+            else:
+                while is_pid_running(parent_pid):
+                    time.sleep(1.0)
+    else:
+        is_child = os.getppid() == parent_pid
+
+        def wait() -> None:
+            while os.getppid() == parent_pid if is_child else is_pid_running(parent_pid):
+                time.sleep(1.0)
+
+    def watch() -> None:
+        wait()
+        os._exit(0)
+
+    threading.Thread(target=watch, name="stop-with-parent", daemon=True).start()

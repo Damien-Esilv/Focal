@@ -143,6 +143,7 @@ fn spawn_sidecar_process(app: &tauri::AppHandle, port: u16) -> Result<(), String
     let mut cmd = Command::new(&bin);
     cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "--headless"])
         .env("FOCAL_NO_AUTO_SHUTDOWN", "1")
+        .env("FOCAL_PARENT_PID", std::process::id().to_string())
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
@@ -173,6 +174,41 @@ fn spawn_sidecar_process(app: &tauri::AppHandle, port: u16) -> Result<(), String
     Ok(())
 }
 
+/// Restart the server if it dies while Focal is open (e.g. killed by a faulty graphics driver): the window
+/// would stay open but dead. At most 3 times in 10 minutes. Returns once the server is stopped on purpose.
+fn keep_server_alive(app: &tauri::AppHandle) {
+    static RESTARTS: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+    let current_pid = |app: &tauri::AppHandle| -> Option<u32> {
+        let state = app.try_state::<SidecarState>()?;
+        let guard = state.0.lock().ok()?;
+        guard.as_ref().map(|child| child.id())
+    };
+    let Some(watched) = current_pid(app) else { return };
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let Some(state) = app.try_state::<SidecarState>() else { return };
+        {
+            let Ok(mut guard) = state.0.lock() else { return };
+            match guard.as_mut() {
+                Some(child) if child.id() == watched => match child.try_wait() {
+                    Ok(Some(_status)) => *guard = None,
+                    _ => continue,
+                },
+                _ => return, // stopped or replaced by Focal itself
+            }
+        }
+        if let Ok(mut restarts) = RESTARTS.lock() {
+            restarts.retain(|at| at.elapsed() < Duration::from_secs(600));
+            if restarts.len() >= 3 {
+                return;
+            }
+            restarts.push(Instant::now());
+        }
+        let _ = spawn_sidecar_and_navigate(app);
+        return;
+    }
+}
+
 fn spawn_sidecar_and_navigate(app: &tauri::AppHandle) -> Result<(), String> {
     let port = find_free_port();
     spawn_sidecar_process(app, port)?;
@@ -187,6 +223,7 @@ fn spawn_sidecar_and_navigate(app: &tauri::AppHandle) -> Result<(), String> {
                         let _ = win.navigate(url);
                     }
                 }
+                keep_server_alive(&handle);
             }
             ServerWaitOutcome::ExitedEarly => {
                 std::thread::sleep(Duration::from_millis(600));
@@ -202,6 +239,7 @@ fn spawn_sidecar_and_navigate(app: &tauri::AppHandle) -> Result<(), String> {
                             let _ = win.navigate(url);
                         }
                     }
+                    keep_server_alive(&handle);
                     return;
                 }
                 if let Some(win) = handle.get_webview_window("main") {

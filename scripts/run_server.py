@@ -35,6 +35,11 @@ def run_server(host: str = "127.0.0.1", port: int = DEFAULT_PORT, *, headless: b
         pass
 
     logger.info("Starting Focal server on http://%s:%s (pid=%s, python=%s)", host, port, os.getpid(), sys.version.split()[0])
+    parent_pid = os.environ.pop("FOCAL_PARENT_PID", "")  # set by the desktop app
+    if parent_pid.isdigit():
+        from core.host_process import stop_with_parent
+
+        stop_with_parent(int(parent_pid))
     try:
         from core.runtime_bootstrap import bootstrap_active_runtime
 
