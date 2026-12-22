@@ -36,7 +36,11 @@
     "resources": {
       "resources/focal-server": "focal-server"
     },
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": true,
+    "linux": {
+      "deb": { "depends": ["zenity | kdialog"] },
+      "rpm": { "depends": ["zenity"] }
+    }
   },
   "plugins": {
     "updater": {

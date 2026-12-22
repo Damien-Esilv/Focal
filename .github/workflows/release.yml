@@ -10,45 +10,57 @@ permissions:
   contents: write
 
 jobs:
-  verify:
-    name: Pre-Release Tests & Checks
+  # The real app must work on every OS before anything is built for the public
+  e2e:
+    name: End-to-end
+    uses: ./.github/workflows/e2e.yml
+    permissions:
+      contents: read
+
+  draft:
+    name: Create the draft release
+    needs: e2e
     runs-on: ubuntu-latest
-    env:
-      FOCAL_NO_AUTO_SHUTDOWN: "1"
-      FOCAL_OFFLINE_TESTS: "1"
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      id: ${{ steps.release.outputs.id }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Install dependencies & run pytest
+      - id: release
         env:
-          FOCAL_DATA_DIR: ${{ runner.temp }}/focal-release-tests
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          uv pip install --system cython "numpy<2"
-          uv pip install --system -r requirements.txt
-          python -m pytest -q
+          TAG="v$(jq -r .version src-tauri/tauri.conf.json)"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the app version $TAG"; exit 1
+          fi
+          find_release() { gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\""; }
+          FOUND="$(find_release)"
+          if [ -z "$FOUND" ]; then
+            NOTES="$(git tag -l --format='%(contents)' "$TAG")"
+            [ -n "$NOTES" ] || NOTES="Download the installer for your OS below (macOS Apple Silicon with CoreML, macOS Intel, Windows with DirectML GPU, or Linux — no Python required)."
+            case "$NOTES" in *"xattr -cr"*) ;; *)
+              NOTES="$NOTES"$'\n\n> **macOS:** If macOS says *"Focal is damaged and can\'t be opened"* (unsigned open-source app), drag `Focal.app` to `/Applications` and run once in Terminal: `xattr -cr /Applications/Focal.app`' ;;
+            esac
+            printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Focal $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+            FOUND="$(find_release)"
+          fi
+          if [ "${FOUND#* }" != "true" ]; then echo "::error::$TAG is already public"; exit 1; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "id=${FOUND% *}" >> "$GITHUB_OUTPUT"
 
   build-desktop:
     name: Build (${{ matrix.label }})
-    needs: verify
+    needs: draft
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: macOS Apple Silicon
-            platform: macos-latest
+            platform: macos-15
             args: "--target aarch64-apple-darwin"
             runtime_flag: "--cpu-only"
           - label: macOS Intel
@@ -56,7 +68,7 @@ jobs:
             args: "--target x86_64-apple-darwin"
             runtime_flag: "--cpu-only"
           - label: Windows x64 (DirectML GPU)
-            platform: windows-latest
+            platform: windows-2025
             args: "--bundles nsis"
             runtime_flag: "--directml"
           - label: Linux x64
@@ -73,7 +85,7 @@ jobs:
           fetch-depth: 0
 
       - name: Speed up Windows build (exclude workspace from Defender real-time scan)
-        if: matrix.platform == 'windows-latest'
+        if: matrix.platform == 'windows-2025'
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath "${{ github.workspace }}" -ErrorAction SilentlyContinue
@@ -111,14 +123,14 @@ jobs:
 
       - name: Install Python dependencies & build fast --onedir sidecar
         run: |
-          uv pip install --system cython "numpy<2" pyinstaller
+          uv pip install --system --constraint constraints.txt pyinstaller
           python scripts/setup_runtime.py --install-deps --production ${{ matrix.runtime_flag }}
           python scripts/build_sidecar.py
 
       - name: Install Tauri CLI
         run: npm ci
 
-      - name: Resolve Tauri build arguments & release notes
+      - name: Resolve Tauri build arguments
         id: tauri_cfg
         shell: bash
         env:
@@ -131,20 +143,7 @@ jobs:
           fi
           echo "args=$EXTRA_ARGS" >> "$GITHUB_OUTPUT"
 
-          TAG_NOTES="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" 2>/dev/null || true)"
-          if [ -z "$TAG_NOTES" ]; then
-            TAG_NOTES="Download the installer for your OS below (macOS Apple Silicon with CoreML, macOS Intel, Windows with DirectML GPU, or Linux — no Python required)."
-          fi
-          if ! printf '%s' "$TAG_NOTES" | grep -q "xattr -cr"; then
-            TAG_NOTES="$TAG_NOTES"$'\n\n> **macOS:** If macOS says *"Focal is damaged and can'\''t be opened"* (unsigned open-source app), drag `Focal.app` to `/Applications` and run once in Terminal: `xattr -cr /Applications/Focal.app`'
-          fi
-          {
-            echo "notes<<EOF_NOTES"
-            printf '%s\n' "$TAG_NOTES"
-            echo "EOF_NOTES"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build Tauri app & publish GitHub Release
+      - name: Build Tauri app & add it to the draft
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -152,9 +151,32 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           NO_STRIP: "true"
         with:
-          tagName: v__VERSION__
-          releaseName: "Focal v__VERSION__"
-          releaseBody: ${{ steps.tauri_cfg.outputs.notes }}
-          releaseDraft: false
-          prerelease: false
+          releaseId: ${{ needs.draft.outputs.id }}
+          tagName: ${{ needs.draft.outputs.tag }}
           args: ${{ steps.tauri_cfg.outputs.args }}
+
+  publish:
+    name: Publish once every OS is ready
+    needs: [draft, build-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.draft.outputs.tag }}
+          SIGNED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          gh release view "$TAG" --json assets --jq '.assets[].name' | tee assets.txt
+          for pattern in '_aarch64\.dmg$' '_x64\.dmg$' '-setup\.exe$' '\.deb$' '\.rpm$'; do
+            grep -qE -- "$pattern" assets.txt || { echo "::error::missing installer: $pattern"; exit 1; }
+          done
+          if [ "$SIGNED" = "true" ]; then
+            # Installed apps read this file to update themselves
+            gh release download "$TAG" --pattern latest.json
+            for os in darwin-aarch64 darwin-x86_64 windows-x86_64 linux-x86_64; do
+              url="$(jq -r --arg os "$os" '.platforms[$os].url // empty' latest.json)"
+              case "$url" in *"/download/$TAG/"*) ;; *) echo "::error::bad update link for $os: '$url'"; exit 1 ;; esac
+              grep -qxF -- "$(basename "$url")" assets.txt || { echo "::error::$os update points to a missing file"; exit 1; }
+            done
+          fi
+          gh release edit "$TAG" --draft=false --latest
