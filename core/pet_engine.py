@@ -255,7 +255,8 @@ def decode_yolo_animal_detections(
 def convert_int8_conv_weights(model_path: Path) -> bytes:
     """
     Rewrite signed ConvInteger weights as unsigned ones (weight + 128, zero point + 128): same results exactly.
-    ONNX Runtime before 1.24 only runs unsigned weights on CPU (last release for Intel Macs: 1.23.2; ROCm pack: 1.22).
+    On CPU, ONNX Runtime before 1.24 refuses signed weights (Intel Macs: 1.23.2; ROCm pack: 1.22), and 1.24
+    (Windows, other packs) runs them 4 times slower: 608 ms instead of 155 on an Apple M-series Mac.
     """
     import onnx
     from onnx import numpy_helper
@@ -369,6 +370,13 @@ class PetEngine:
         if cache_tag == PET_DETECTOR_ID:
             candidates = ["CPUExecutionProvider"]
 
+        model: str | bytes = str(model_path)
+        if cache_tag == PET_DETECTOR_ID:
+            try:
+                model = convert_int8_conv_weights(model_path)
+            except Exception as exc:
+                logger.warning("PetEngine: the detector keeps its original weights: %s", exc)
+
         # Honor cached DirectML-vs-CPU benchmark decision on non-discrete GPUs (matches FaceEngine)
         if (
             "DmlExecutionProvider" in candidates
@@ -396,23 +404,12 @@ class PetEngine:
 
             try:
                 with gpu_guard.first_use(cache_tag, cand, self._hardware):
-                    try:
-                        sess = ort.InferenceSession(
-                            str(model_path),
-                            sess_options=so,
-                            providers=cand_provs,
-                            provider_options=prov_opts,
-                        )
-                    except Exception as exc:
-                        if "ConvInteger" not in str(exc):
-                            raise
-                        logger.info("ONNX Runtime %s cannot run signed ConvInteger weights: converting them", ort.__version__)
-                        sess = ort.InferenceSession(
-                            convert_int8_conv_weights(model_path),
-                            sess_options=so,
-                            providers=cand_provs,
-                            provider_options=prov_opts,
-                        )
+                    sess = ort.InferenceSession(
+                        model,
+                        sess_options=so,
+                        providers=cand_provs,
+                        provider_options=prov_opts,
+                    )
                     inp_name = sess.get_inputs()[0].name
                     sess.run(None, {inp_name: np.zeros(dummy_shape, dtype=np.float32)})
                     self._check_gpu_results(sess, model_path, cache_tag, cand, dummy_shape)

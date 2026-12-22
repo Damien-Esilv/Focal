@@ -331,3 +331,39 @@ def test_linux_libraries_are_not_installed_twice(tmp_path: Path) -> None:
     assert (tmp_path / "libblas-1.so.3").read_bytes() == b"12345"
     assert not (libs / "libblas-1.so.3").exists()
     assert (libs / "libonly.so").exists() and (tmp_path / "libz.so").is_symlink()
+
+
+def test_pet_detector_always_uses_the_fast_weights(tmp_path: Path, monkeypatch) -> None:
+    """ONNX Runtime 1.24 (Windows, hardware packs) takes 4 times longer with signed INT8 weights."""
+    import numpy as np
+    import onnxruntime as ort
+
+    from core import pet_engine as pe
+
+    loaded = []
+
+    class _Session:
+        def __init__(self, model, **_kw) -> None:
+            loaded.append(model)
+
+        def get_inputs(self):
+            return [type("I", (), {"name": "x"})()]
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+        def run(self, *_a):
+            return [np.ones((1, 4), dtype=np.float32)]
+
+    monkeypatch.setattr(ort, "InferenceSession", _Session)
+    monkeypatch.setattr(pe, "convert_int8_conv_weights", lambda _path: b"converted")
+    path = tmp_path / "detector.onnx"
+    pe.PetEngine()._create_session(path, pe.PET_DETECTOR_ID, (1, 3, 8, 8))
+    assert loaded == [b"converted"]
+
+    def broken(_path):
+        raise ValueError("unknown model")
+
+    monkeypatch.setattr(pe, "convert_int8_conv_weights", broken)
+    pe.PetEngine()._create_session(path, pe.PET_DETECTOR_ID, (1, 3, 8, 8))
+    assert loaded[-1] == str(path)

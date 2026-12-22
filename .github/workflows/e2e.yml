@@ -96,7 +96,7 @@ jobs:
           FOCAL_OFFLINE_TESTS: "1"
           FOCAL_DATA_DIR: ${{ runner.temp }}/focal-tests
           FOCAL_E2E_MODELS_DIR: ${{ github.workspace }}/e2e-models
-        run: python -m pytest -q -rs
+        run: python -m pytest -q -rs --durations=8
 
   app:
     name: Compiled app (${{ matrix.os }})
