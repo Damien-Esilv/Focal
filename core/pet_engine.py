@@ -415,6 +415,7 @@ class PetEngine:
                         )
                     inp_name = sess.get_inputs()[0].name
                     sess.run(None, {inp_name: np.zeros(dummy_shape, dtype=np.float32)})
+                    self._check_gpu_results(sess, model_path, cache_tag, cand, dummy_shape)
                 bound = sess.get_providers()
                 bound_primary = str(bound[0]) if bound else cand
                 if cand != "CPUExecutionProvider" and bound_primary == "CPUExecutionProvider" and idx < len(candidates) - 1:
@@ -428,6 +429,24 @@ class PetEngine:
         if last_exc is not None:
             raise last_exc
         raise RuntimeError(f"Unable to load ONNX model: {model_path}")
+
+    def _check_gpu_results(self, sess: Any, model_path: Path, tag: str, provider: str, shape: tuple[int, ...]) -> None:
+        """Once per computer: a faulty driver can return wrong numbers without any error (see FaceEngine)."""
+        if provider in ("CPUExecutionProvider", "CoreMLExecutionProvider") or gpu_guard.results_checked(tag, provider, self._hardware):
+            return
+        import onnxruntime as ort
+
+        # smooth random image: large areas of colour, like a photo
+        small = np.random.default_rng(0).random((shape[2] // 16, shape[3] // 16, 3), dtype=np.float32)
+        image = np.transpose(cv2.resize(small, (shape[3], shape[2]), interpolation=cv2.INTER_CUBIC), (2, 0, 1))[None]
+        inputs = {sess.get_inputs()[0].name: ((image - _IMAGENET_MEAN) / _IMAGENET_STD).astype(np.float32)}
+        cpu = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        got = np.asarray(sess.run(None, inputs)[0], dtype=np.float64).ravel()
+        want = np.asarray(cpu.run(None, inputs)[0], dtype=np.float64).ravel()
+        similarity = float(got @ want / max(float(np.linalg.norm(got) * np.linalg.norm(want)), 1e-12))
+        if not similarity > 0.99:  # also true for NaN
+            raise gpu_guard.GpuSkipped(f"{provider} returns wrong results (similarity with the CPU: {similarity:.3f})")
+        gpu_guard.mark_results_checked(tag, provider, self._hardware)
 
     def ensure_loaded(self, variant: str | None = None) -> tuple[Any, Any]:
         if variant is not None:
@@ -454,7 +473,7 @@ class PetEngine:
                     self._det_sess = det_sess
                     self._detector_provider = det_prov
                 else:
-                    det_prov = self._active_provider
+                    det_prov = self._detector_provider
 
                 if self._reid_sess is None or self._loaded_variant != self._variant:
                     reid_sess, reid_prov = self._create_session(reid_path, reid_id, (1, 3, 224, 224))
@@ -553,6 +572,8 @@ class PetEngine:
                 ]
                 embs = np.stack(embs_list, axis=0)
 
+        if not np.isfinite(embs).all():
+            raise ValueError("the pet model returned invalid numbers")
         norms = np.linalg.norm(embs, axis=1, keepdims=True)
         norms = np.where(norms > 1e-8, norms, 1.0)
         embs = (embs / norms).astype(np.float32)

@@ -985,8 +985,8 @@ def test_pet_engine_int8_detector_cpu_routing_and_static_batch_reid_guard(monkey
     class _FakeOrtSess:
         def __init__(self, model_path, **kwargs):
             key = "det" if Path(model_path).name == "det.onnx" else "reid"
-            seen_providers[key] = list(kwargs.get("providers") or [])
-            self._provs = seen_providers[key]
+            self._provs = list(kwargs.get("providers") or [])
+            seen_providers.setdefault(key, self._provs)  # the CPU then checks the results of the GPU
 
         def get_inputs(self):
             return [types.SimpleNamespace(name="input", shape=[1, 3, 224, 224])]
@@ -996,7 +996,7 @@ def test_pet_engine_int8_detector_cpu_routing_and_static_batch_reid_guard(monkey
 
         def run(self, _out, feed):
             arr = next(iter(feed.values()))
-            return [np.zeros((arr.shape[0], 512), dtype=np.float32)]
+            return [np.ones((arr.shape[0], 512), dtype=np.float32)]
 
     monkeypatch.setattr(ort, "InferenceSession", _FakeOrtSess)
     _d_sess, d_prov = pe._create_session(tmp_path / "det.onnx", PET_DETECTOR_ID, (1, 3, 640, 640))
