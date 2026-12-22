@@ -707,6 +707,7 @@ class Suite:
         pet = self.api.call("POST", "/api/people", {"name": "Chelsea", "kind": "pet"})
         needed = self.api.call("POST", "/api/models/ensure-for-selection", {"person_ids": [pet["id"]]})
         self._wait_models(needed["missing"])
+        t0 = time.monotonic()
         res = self.api.upload(f"/api/people/{pet['id']}/photos", "files", [("chat.png", encode(cat, "PNG"))])
         assert not res["models_pending"], "pet models are not installed"
         assert res["added"][0]["face_count"] == 1, f"cat not found on the reference: {res['added']}"
@@ -715,10 +716,12 @@ class Suite:
         write(root / "chat petit.jpg", encode(cat.resize((320, 213))))
         write(root / "groupe.jpg", encode(self.group))
         eid = self.create_event("Animaux", root, selected_person_ids=[pet["id"]])
+        t1 = time.monotonic()
         results = self.run_event(eid)
+        t2 = time.monotonic()
         found = sorted(m["filename"] for m in results["people"][pet["id"]]["matches"])
         assert found == ["chat miroir.jpg", "chat petit.jpg"], f"wrong pet matches: {found}"
-        return f"cat found on {len(found)}/2 photos, none on the group photo - {self.status()['pet_model'].get('active_provider')}"
+        return f"cat found on {len(found)}/2 photos, none on the group photo - {self.status()['pet_model'].get('active_provider')} (reference {t1 - t0:.1f}s, search {t2 - t1:.1f}s)"
 
     def check_no_crash_in_log(self) -> str:
         log = Path(self.args.app_data_dir) / "server.log"
@@ -865,7 +868,7 @@ def main() -> int:
     p.add_argument("--save-embeddings", default="")
     p.add_argument("--compare-embeddings", default="")
     p.add_argument("--min-cosine", type=float, default=0.999)
-    p.add_argument("--report", default="", help="Write a JSON report here")
+    p.add_argument("--report", default="", help="Write a JSON report here, and the server log next to it")
     args = p.parse_args()
     if not (args.server or args.base_url or args.app_data_dir):
         p.error("--server, --base-url or --app-data-dir is required")
@@ -877,14 +880,19 @@ def main() -> int:
     try:
         suite.run()
     finally:
-        log_tail = suite.server.log_tail() if suite.server else ""
+        if suite.server:
+            log = suite.server.log_text()
+        else:
+            path = Path(args.app_data_dir) / "server.log" if args.app_data_dir else None
+            log = path.read_text(encoding="utf-8", errors="replace") if path and path.is_file() else ""
         if suite.server:
             suite.server.stop()
         if not args.work_dir:
             shutil.rmtree(win_long(work), ignore_errors=True)
     if report.failures:
-        print("\n--- end of server.log ---\n" + log_tail)
+        print("\n--- end of server.log ---\n" + "\n".join(log.splitlines()[-40:]))
     if args.report:
+        Path(args.report).with_suffix(".server.log").write_text(log, encoding="utf-8")
         Path(args.report).write_text(json.dumps({"rows": report.rows, "metrics": report.metrics}, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"\n{len(report.rows) - len(report.failures)}/{len(report.rows)} checks passed - {json.dumps(report.metrics, ensure_ascii=False)}")
     for row in report.failures:
