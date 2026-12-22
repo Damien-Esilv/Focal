@@ -123,7 +123,8 @@ jobs:
           - { os: windows-2025, runtime: --directml, bundles: nsis }
           - { os: ubuntu-22.04, runtime: --cpu-only, bundles: "deb,rpm" }
           - { os: macos-15, runtime: --cpu-only, bundles: "app,dmg" }
-          - { os: macos-15-intel, runtime: --cpu-only, bundles: "app,dmg" }
+          # The .dmg takes more than 2 minutes on Intel: only for a release, pull requests test the app inside it
+          - { os: macos-15-intel, runtime: --cpu-only, bundles: "${{ inputs.release && 'app,dmg' || 'app' }}" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -172,11 +173,16 @@ jobs:
           # The best compression takes 2 minutes on Windows: only for a release
           COMPRESSION=${{ inputs.release && 'lzma' || 'zlib' }}
           echo "{\"bundle\":{\"createUpdaterArtifacts\":$SIGNED,\"windows\":{\"nsis\":{\"compression\":\"$COMPRESSION\"}}}}" > src-tauri/tauri.bundle.json
-          npx tauri bundle --bundles ${{ matrix.bundles }} --config src-tauri/tauri.bundle.json
-          python scripts/ci/release_files.py collect installers
           python -c "import insightface, pathlib, shutil; shutil.copy(pathlib.Path(insightface.__file__).parent / 'data/images/t1.jpg', 't1.jpg')"
+          tar -cf - -C src-tauri/resources focal-server -C "$GITHUB_WORKSPACE" t1.jpg | gzip -1 > focal-server.tgz &
+          npx tauri bundle --bundles ${{ matrix.bundles }} --config src-tauri/tauri.bundle.json
+          wait $!
+          mkdir -p installers
+          if [ "${{ matrix.bundles }}" = "app" ]; then
+            tar -cf - -C src-tauri/target/release/bundle/macos Focal.app | gzip -1 > installers/Focal.app.tgz
+          fi
+          python scripts/ci/release_files.py collect installers
           cp t1.jpg installers/
-          tar -czf focal-server.tgz -C src-tauri/resources focal-server -C "$GITHUB_WORKSPACE" t1.jpg
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.os }}
@@ -266,6 +272,7 @@ jobs:
             --report "report-${{ matrix.os }}-${{ matrix.pack || 'app' }}.json" --save-embeddings "embeddings-${{ matrix.os }}-${{ matrix.pack || 'app' }}.npz"
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true  # only a report: a network error of GitHub must not fail a test that passed
         with:
           name: report-${{ matrix.os }}-${{ matrix.pack || 'app' }}
           path: |
@@ -376,9 +383,13 @@ jobs:
       - name: Launch and search photos (macOS)
         if: runner.os == 'macOS'
         run: |
-          hdiutil attach -nobrowse -readonly -mountpoint /tmp/focal-dmg ./*.dmg
-          cp -R /tmp/focal-dmg/Focal.app /Applications/
-          hdiutil detach /tmp/focal-dmg
+          if [ -f Focal.app.tgz ]; then
+            tar -xzf Focal.app.tgz -C /Applications
+          else
+            hdiutil attach -nobrowse -readonly -mountpoint /tmp/focal-dmg ./*.dmg
+            cp -R /tmp/focal-dmg/Focal.app /Applications/
+            hdiutil detach /tmp/focal-dmg
+          fi
           open /Applications/Focal.app
           python scripts/e2e_api_check.py --app-data-dir "$HOME/Library/Application Support/com.damienesilv.focal" --group-photo t1.jpg --report report-installer-macos.json
           osascript -e 'tell application "Focal" to quit' || pkill -f Focal.app/Contents/MacOS
@@ -387,6 +398,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true  # only a report: a network error of GitHub must not fail a test that passed
         with:
           name: report-installer-${{ matrix.name }}
           path: report-*
