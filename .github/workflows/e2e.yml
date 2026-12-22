@@ -97,8 +97,8 @@ jobs:
       - name: x64 Python, like the app (setup-python needs 100 s for it)
         if: matrix.os == 'windows-11-arm'
         run: |
-          uv venv --seed --python cpython-3.12-windows-x86_64-none .venv-x64
-          echo "${{ github.workspace }}/.venv-x64/Scripts" >> "$GITHUB_PATH"
+          uv venv --seed --python cpython-3.12-windows-x86_64-none "$RUNNER_TEMP/venv-x64"
+          echo "${{ runner.temp }}/venv-x64/Scripts" >> "$GITHUB_PATH"
       - name: Install (same script and versions as a release)
         run: python scripts/setup_runtime.py --install-deps ${{ matrix.runtime }}
       - uses: actions/cache/restore@v4
@@ -244,8 +244,8 @@ jobs:
       - name: x64 Python (setup-python needs 100 s for it)
         if: matrix.os == 'windows-11-arm'
         run: |
-          uv venv --seed --python cpython-3.12-windows-x86_64-none .venv-x64
-          echo "${{ github.workspace }}/.venv-x64/Scripts" >> "$GITHUB_PATH"
+          uv venv --seed --python cpython-3.12-windows-x86_64-none "$RUNNER_TEMP/venv-x64"
+          echo "${{ runner.temp }}/venv-x64/Scripts" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
         with:
           name: focal-server-${{ matrix.app }}
@@ -258,6 +258,7 @@ jobs:
       - name: Full scenario
         run: |
           python -m pip install -q -c constraints.txt numpy pillow pillow-heif
+          python -m pip install -q -c constraints.txt --no-deps scikit-image  # only for its photo of a cat
           tar -xzf focal-server.tgz && rm focal-server.tgz
           EXE="focal-server/focal-server"; [ "$RUNNER_OS" = "Windows" ] && EXE="$EXE.exe"
           PACK=(); [ -n "${{ matrix.pack }}" ] && PACK=(--pack "${{ matrix.pack }}" --expect-pack "${{ matrix.expect }}")

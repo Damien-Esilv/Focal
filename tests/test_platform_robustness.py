@@ -40,10 +40,11 @@ def test_checking_a_process_does_not_disturb_it() -> None:
 @pytest.mark.skipif(sys.platform != "win32", reason="needs PowerShell")
 @pytest.mark.parametrize("text", ["C:\\Photos été\\Noël à l'école", "C:\\Users\\Zoé\\写真 😀"])
 def test_windows_dialogs_return_paths_with_accents(text: str) -> None:
-    from core.host_process import powershell_quote, run_powershell
+    from core.host_process import DIALOG_TIMEOUT, powershell_quote, run_powershell
 
-    assert run_powershell(f"Write-Output {powershell_quote(text)}", timeout=60) == text
-    assert run_powershell("exit 3", timeout=60) == ""
+    # The very first PowerShell of a new Windows on ARM machine can need more than a minute
+    assert run_powershell(f"Write-Output {powershell_quote(text)}", timeout=DIALOG_TIMEOUT) == text
+    assert run_powershell("exit 3", timeout=DIALOG_TIMEOUT) == ""
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell scripts")
