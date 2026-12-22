@@ -25,7 +25,7 @@ def nuget(name: str, version: str, dest: Path) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--models-dir", required=True)
-    args = parser.parse_args()
+    models_dir = Path(parser.parse_args().models_dir).resolve()  # the check runs from another folder
     work = ROOT / "build" / "directml-check"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
@@ -60,9 +60,9 @@ def main() -> int:
     small = Image.fromarray(rng.integers(0, 256, (24, 24, 3), dtype=np.uint8))
     failed = []
     for pattern, shape in (("det_10g.onnx", (1, 3, 640, 640)), ("w600k_r50.onnx", (1, 3, 112, 112)), ("pet_reid_base/model.onnx", (1, 3, 224, 224))):
-        model = next(Path(args.models_dir).rglob(pattern), None)
+        model = next(models_dir.rglob(pattern), None)
         if model is None:
-            print(f"{pattern}: not found in {[p.name for p in Path(args.models_dir).rglob('*.onnx')]}")
+            print(f"{pattern}: not found in {[p.name for p in models_dir.rglob('*.onnx')]}")
             failed.append(pattern)
             continue
         pixels = np.asarray(small.resize((shape[3], shape[2]), Image.Resampling.BICUBIC), dtype=np.float32)
