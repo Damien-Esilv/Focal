@@ -367,3 +367,27 @@ def test_pet_detector_always_uses_the_fast_weights(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(pe, "convert_int8_conv_weights", broken)
     pe.PetEngine()._create_session(path, pe.PET_DETECTOR_ID, (1, 3, 8, 8))
     assert loaded[-1] == str(path)
+
+
+def test_release_needs_every_installer_and_describes_the_update(tmp_path: Path) -> None:
+    from scripts.ci.release_files import INSTALLERS, MAC_UPDATES, manifest
+
+    names = [name.format(v="9.8.7") for name in INSTALLERS]
+    for name in names:
+        (tmp_path / name).write_bytes(b"x")
+    assert manifest(tmp_path, "v9.8.7", "me/focal", "notes") is None  # not signed
+
+    updates = [*(n for n in names if not n.endswith(".dmg")), *MAC_UPDATES]
+    for name in updates:
+        (tmp_path / name).write_bytes(b"x")
+        (tmp_path / f"{name}.sig").write_text(f"signature of {name}\n")
+    latest = manifest(tmp_path, "v9.8.7", "me/focal", "notes")
+    assert latest["version"] == "9.8.7"
+    for system in ("windows-x86_64", "linux-x86_64", "linux-x86_64-rpm", "darwin-aarch64", "darwin-x86_64"):
+        entry = latest["platforms"][system]
+        name = entry["url"].removeprefix("https://github.com/me/focal/releases/download/v9.8.7/")
+        assert entry["signature"] == f"signature of {name}" and (tmp_path / name).is_file()
+
+    (tmp_path / "Focal_x64.app.tar.gz.sig").unlink()
+    with pytest.raises(SystemExit, match="Focal_x64.app.tar.gz.sig"):
+        manifest(tmp_path, "v9.8.7", "me/focal", "notes")

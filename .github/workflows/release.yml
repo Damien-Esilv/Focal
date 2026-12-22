@@ -1,5 +1,8 @@
 name: Release Desktop App (Tauri)
 
+# Check the version -> build and test every installer (e2e.yml) -> publish those same files.
+# Nothing is public until every OS has passed.
+
 on:
   push:
     tags:
@@ -7,176 +10,74 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  # The real app must work on every OS before anything is built for the public
-  e2e:
-    name: End-to-end
-    uses: ./.github/workflows/e2e.yml
-    permissions:
-      contents: read
-
-  draft:
-    name: Create the draft release
-    needs: e2e
+  version:
+    name: Check the version
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.release.outputs.tag }}
-      id: ${{ steps.release.outputs.id }}
+      tag: ${{ steps.check.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - id: release
+      - id: check
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v$(jq -r .version src-tauri/tauri.conf.json)"
           if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match the app version $TAG"; exit 1
           fi
-          find_release() { gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\""; }
-          FOUND="$(find_release)"
-          if [ -z "$FOUND" ]; then
-            NOTES="$(git tag -l --format='%(contents)' "$TAG")"
-            [ -n "$NOTES" ] || NOTES="Download the installer for your OS below (macOS Apple Silicon with CoreML, macOS Intel, Windows with DirectML GPU, or Linux — no Python required)."
-            case "$NOTES" in *"xattr -cr"*) ;; *)
-              NOTES="$NOTES"$'\n\n> **macOS:** If macOS says *"Focal is damaged and can\'t be opened"* (unsigned open-source app), drag `Focal.app` to `/Applications` and run once in Terminal: `xattr -cr /Applications/Focal.app`' ;;
-            esac
-            printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
-            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Focal $TAG" --notes-file "$RUNNER_TEMP/notes.md"
-            FOUND="$(find_release)"
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::$TAG is already public"; exit 1
           fi
-          if [ "${FOUND#* }" != "true" ]; then echo "::error::$TAG is already public"; exit 1; fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "id=${FOUND% *}" >> "$GITHUB_OUTPUT"
 
-  build-desktop:
-    name: Build (${{ matrix.label }})
-    needs: draft
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macOS Apple Silicon
-            platform: macos-15
-            args: "--target aarch64-apple-darwin"
-            runtime_flag: "--cpu-only"
-          - label: macOS Intel
-            platform: macos-15-intel
-            args: "--target x86_64-apple-darwin"
-            runtime_flag: "--cpu-only"
-          - label: Windows x64 (DirectML GPU)
-            platform: windows-2025
-            args: "--bundles nsis"
-            runtime_flag: "--directml"
-          - label: Linux x64
-            platform: ubuntu-22.04
-            args: "--bundles deb,rpm"
-            runtime_flag: "--cpu-only"
-
-    runs-on: ${{ matrix.platform }}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Speed up Windows build (exclude workspace from Defender real-time scan)
-        if: matrix.platform == 'windows-2025'
-        shell: pwsh
-        run: |
-          Add-MpPreference -ExclusionPath "${{ github.workspace }}" -ErrorAction SilentlyContinue
-          Add-MpPreference -ExclusionPath "${{ runner.temp }}" -ErrorAction SilentlyContinue
-
-      - name: Install Linux system libraries (Tauri v2)
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv (fast Python installer)
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "src-tauri -> target"
-
-      - name: Install Python dependencies & build fast --onedir sidecar
-        run: |
-          uv pip install --system --constraint constraints.txt pyinstaller
-          python scripts/setup_runtime.py --install-deps --production ${{ matrix.runtime_flag }}
-          python scripts/build_sidecar.py
-
-      - name: Install Tauri CLI
-        run: npm ci
-
-      - name: Resolve Tauri build arguments
-        id: tauri_cfg
-        shell: bash
-        env:
-          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-        run: |
-          EXTRA_ARGS="${{ matrix.args }}"
-          if [ "$HAS_SIGNING_KEY" != "true" ]; then
-            echo '{"bundle":{"createUpdaterArtifacts":false}}' > src-tauri/tauri.unsigned.json
-            EXTRA_ARGS="$EXTRA_ARGS --config src-tauri/tauri.unsigned.json"
-          fi
-          echo "args=$EXTRA_ARGS" >> "$GITHUB_OUTPUT"
-
-      - name: Build Tauri app & add it to the draft
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          NO_STRIP: "true"
-        with:
-          releaseId: ${{ needs.draft.outputs.id }}
-          tagName: ${{ needs.draft.outputs.tag }}
-          args: ${{ steps.tauri_cfg.outputs.args }}
+  e2e:
+    name: End-to-end
+    needs: version
+    uses: ./.github/workflows/e2e.yml
+    with:
+      release: true
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
   publish:
-    name: Publish once every OS is ready
-    needs: [draft, build-desktop]
+    name: Publish the tested installers
+    needs: [version, e2e]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.draft.outputs.tag }}
-          SIGNED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          path: installers
+          merge-multiple: true
+      - name: Release notes
         run: |
-          gh release view "$TAG" --json assets --jq '.assets[].name' | tee assets.txt
-          for pattern in '_aarch64\.dmg$' '_x64\.dmg$' '-setup\.exe$' '\.deb$' '\.rpm$'; do
-            grep -qE -- "$pattern" assets.txt || { echo "::error::missing installer: $pattern"; exit 1; }
-          done
-          if [ "$SIGNED" = "true" ]; then
-            # Installed apps read this file to update themselves
-            gh release download "$TAG" --pattern latest.json
-            for os in darwin-aarch64 darwin-x86_64 windows-x86_64 linux-x86_64; do
-              url="$(jq -r --arg os "$os" '.platforms[$os].url // empty' latest.json)"
-              case "$url" in *"/download/$TAG/"*) ;; *) echo "::error::bad update link for $os: '$url'"; exit 1 ;; esac
-              grep -qxF -- "$(basename "$url")" assets.txt || { echo "::error::$os update points to a missing file"; exit 1; }
-            done
-          fi
+          git fetch --quiet --force --tags
+          NOTES="$(git tag -l --format='%(contents)' "$TAG")"
+          [ -n "$NOTES" ] || NOTES="Download the installer for your OS below (macOS Apple Silicon with CoreML, macOS Intel, Windows with DirectML GPU, or Linux — no Python required)."
+          case "$NOTES" in *"xattr -cr"*) ;; *)
+            NOTES="$NOTES"$'\n\n> **macOS:** If macOS says *"Focal is damaged and can\'t be opened"* (unsigned open-source app), drag `Focal.app` to `/Applications` and run once in Terminal: `xattr -cr /Applications/Focal.app`' ;;
+          esac
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
+      - name: Check the files and describe the update
+        run: |
+          rm installers/t1.jpg  # photo of the tests
+          python3 scripts/ci/release_files.py manifest installers "$TAG" "$GITHUB_REPOSITORY" "$RUNNER_TEMP/notes.md"
+      - name: Publish
+        run: |
+          # A draft stays hidden until every file is uploaded; a failed attempt can be run again
+          gh release view "$TAG" > /dev/null 2>&1 || \
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Focal $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release upload "$TAG" installers/* --clobber
           gh release edit "$TAG" --draft=false --latest
