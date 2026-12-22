@@ -227,3 +227,18 @@ def test_pinned_versions_satisfy_the_requirements() -> None:
                     checked += 1
             assert Requirement("numpy<2.4").specifier.contains(pinned["numpy"]), "required by openvino 2025.4.1"
     assert checked > 150
+
+
+def test_modules_left_out_of_the_compiled_app_are_not_needed() -> None:
+    """v1.5.4 shipped without numpy.testing, which scipy imports: no photo could be analysed."""
+    from scripts.build_sidecar import COMMON_EXCLUDES
+
+    code = (
+        "import sys\n"
+        f"sys.modules.update(dict.fromkeys({list(COMMON_EXCLUDES)!r}))\n"  # None = import refused
+        "import app, core.face_engine, core.pet_engine\n"
+        "import scipy.spatial, skimage.transform\n"
+        "from insightface.app import FaceAnalysis\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr[-1500:]

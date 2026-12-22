@@ -35,7 +35,6 @@ COMMON_EXCLUDES = (
     "PySide2",
     "PySide6",
     "PIL.ImageQt",
-    "numpy.testing",
     "scipy.tests",
     "skimage.data",
 )
