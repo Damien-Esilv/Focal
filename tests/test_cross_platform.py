@@ -242,3 +242,48 @@ def test_modules_left_out_of_the_compiled_app_are_not_needed() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr[-1500:]
+
+
+@pytest.mark.parametrize("zero_point", [None, 3])
+def test_unsigned_conv_weights_give_exactly_the_same_results(tmp_path: Path, zero_point: int | None) -> None:
+    """Pet detection crashed on Intel Macs: ONNX Runtime < 1.24 has no CPU kernel for signed ConvInteger weights."""
+    import numpy as np
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper, save
+
+    from core.pet_engine import convert_int8_conv_weights
+
+    rng = np.random.default_rng(7)
+    weights = rng.integers(-128, 128, (4, 3, 3, 3), dtype=np.int8)
+    inits = [numpy_helper.from_array(weights, "w"), numpy_helper.from_array(np.array(9, np.uint8), "xz")]
+    inputs = ["x", "w", "xz"]
+    if zero_point is not None:
+        inits.append(numpy_helper.from_array(np.array(zero_point, np.int8), "wz"))
+        inputs.append("wz")
+    graph = helper.make_graph(
+        [helper.make_node("ConvInteger", inputs, ["y"])],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.UINT8, [1, 3, 8, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.INT32, [1, 4, 6, 6])],
+        inits,
+    )
+    path = tmp_path / "m.onnx"
+    save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 20)], ir_version=9), str(path))
+    x = rng.integers(0, 256, (1, 3, 8, 8), dtype=np.uint8)
+    got = ort.InferenceSession(convert_int8_conv_weights(path), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+
+    w = weights.astype(np.int32) - (zero_point or 0)
+    xs = x.astype(np.int32) - 9
+    want = np.array([[[(xs[0, :, i : i + 3, j : j + 3] * w[k]).sum() for j in range(6)] for i in range(6)] for k in range(4)])
+    assert np.array_equal(got[0], want)
+
+
+def test_real_pet_detector_loads_with_this_onnx_runtime() -> None:
+    from core.pet_engine import PET_DETECTOR_ID, PetEngine
+
+    models = os.environ.get("FOCAL_E2E_MODELS_DIR", "")
+    model = Path(models) / "pet_detector" / "mdv6-yolov9c-int8.onnx"
+    if not models or not model.is_file():
+        pytest.skip("FOCAL_E2E_MODELS_DIR is not set")
+    session, provider = PetEngine()._create_session(model, PET_DETECTOR_ID, (1, 3, 640, 640))
+    assert provider in ("CPUExecutionProvider", "CoreMLExecutionProvider")

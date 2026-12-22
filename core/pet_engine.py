@@ -251,6 +251,48 @@ def decode_yolo_animal_detections(
     return out
 
 
+def convert_int8_conv_weights(model_path: Path) -> bytes:
+    """
+    Rewrite signed ConvInteger weights as unsigned ones (weight + 128, zero point + 128): same results exactly.
+    ONNX Runtime before 1.24 only runs unsigned weights on CPU (last release for Intel Macs: 1.23.2; ROCm pack: 1.22).
+    """
+    import onnx
+    from onnx import numpy_helper
+
+    model = onnx.load(str(model_path))
+    inits = {init.name: init for init in model.graph.initializer}
+    added: dict[str, str] = {}
+
+    def _unsigned(name: str) -> str:
+        if name not in added:
+            shifted = (numpy_helper.to_array(inits[name]).astype(np.int16) + 128).astype(np.uint8)
+            added[name] = f"{name}__uint8"
+            model.graph.initializer.append(numpy_helper.from_array(shifted, added[name]))
+        return added[name]
+
+    for node in model.graph.node:
+        if node.op_type != "ConvInteger" or node.input[1] not in inits:
+            continue
+        if inits[node.input[1]].data_type != onnx.TensorProto.INT8:
+            continue
+        node.input[1] = _unsigned(node.input[1])
+        if len(node.input) > 3 and node.input[3]:
+            node.input[3] = _unsigned(node.input[3])
+        else:
+            if "focal_zero_point_128" not in added:
+                added["focal_zero_point_128"] = "focal_zero_point_128"
+                model.graph.initializer.append(numpy_helper.from_array(np.array(128, dtype=np.uint8), "focal_zero_point_128"))
+            while len(node.input) < 3:
+                node.input.append("")
+            del node.input[3:]
+            node.input.append("focal_zero_point_128")
+    used = {name for node in model.graph.node for name in node.input}
+    kept = [init for init in model.graph.initializer if init.name in used]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(kept)
+    return model.SerializeToString()
+
+
 class PetEngine:
     """Lazy-loaded MegaDetector v6 INT8 + open-noodle Pet Re-ID with cross-platform hardware acceleration."""
 
@@ -348,12 +390,23 @@ class PetEngine:
                 prov_opts.append(opt)
 
             try:
-                sess = ort.InferenceSession(
-                    str(model_path),
-                    sess_options=so,
-                    providers=cand_provs,
-                    provider_options=prov_opts,
-                )
+                try:
+                    sess = ort.InferenceSession(
+                        str(model_path),
+                        sess_options=so,
+                        providers=cand_provs,
+                        provider_options=prov_opts,
+                    )
+                except Exception as exc:
+                    if "ConvInteger" not in str(exc):
+                        raise
+                    logger.info("ONNX Runtime %s cannot run signed ConvInteger weights: converting them", ort.__version__)
+                    sess = ort.InferenceSession(
+                        convert_int8_conv_weights(model_path),
+                        sess_options=so,
+                        providers=cand_provs,
+                        provider_options=prov_opts,
+                    )
                 inp_name = sess.get_inputs()[0].name
                 sess.run(None, {inp_name: np.zeros(dummy_shape, dtype=np.float32)})
                 bound = sess.get_providers()

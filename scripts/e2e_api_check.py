@@ -35,6 +35,7 @@ import shlex
 import shutil
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -569,7 +570,13 @@ class Suite:
                 with contextlib.suppress(OSError):
                     self.wfile.write(body)
 
-        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class LocalServer(http.server.ThreadingHTTPServer):
+            def server_bind(self) -> None:
+                # HTTPServer.server_bind looks up the machine's full name: 35 s on some Macs
+                socketserver.TCPServer.server_bind(self)
+                self.server_name, self.server_port = self.server_address[:2]
+
+        httpd = LocalServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         try:
             url = f"http://127.0.0.1:{httpd.server_address[1]}/galerie"

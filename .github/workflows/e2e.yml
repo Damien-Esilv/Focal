@@ -28,13 +28,18 @@ jobs:
   models:
     name: AI models
     runs-on: ubuntu-latest
+    outputs:
+      # Computed once: hashFiles gives another value on Windows (CRLF checkout)
+      key: focal-models-${{ steps.hash.outputs.value }}
     steps:
       - uses: actions/checkout@v4
+      - id: hash
+        run: echo "value=${{ hashFiles('core/model_hub.py') }}" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache@v4
         with:
           path: e2e-models
-          key: focal-models-${{ hashFiles('core/model_hub.py') }}
+          key: focal-models-${{ steps.hash.outputs.value }}
           enableCrossOsArchive: true
       - uses: actions/setup-python@v5
         if: steps.cache.outputs.cache-hit != 'true'
@@ -83,7 +88,8 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: e2e-models
-          key: focal-models-${{ hashFiles('core/model_hub.py') }}
+          key: ${{ needs.models.outputs.key }}
+          fail-on-cache-miss: true
           enableCrossOsArchive: true
       - name: Unit tests
         env:
@@ -120,7 +126,8 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: e2e-models
-          key: focal-models-${{ hashFiles('core/model_hub.py') }}
+          key: ${{ needs.models.outputs.key }}
+          fail-on-cache-miss: true
           enableCrossOsArchive: true
       - name: Full scenario on the compiled app
         run: |
@@ -147,7 +154,8 @@ jobs:
 
   packs:
     name: ${{ matrix.name }}
-    needs: app
+    needs: [models, app]
+    if: ${{ !cancelled() && needs.models.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -174,15 +182,16 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: e2e-models
-          key: focal-models-${{ hashFiles('core/model_hub.py') }}
+          key: ${{ needs.models.outputs.key }}
+          fail-on-cache-miss: true
           enableCrossOsArchive: true
       - name: Full scenario
         run: |
           pip install -q -c constraints.txt numpy pillow pillow-heif
           tar -xzf focal-server.tgz && rm focal-server.tgz
           EXE="focal-server/focal-server"; [ "$RUNNER_OS" = "Windows" ] && EXE="$EXE.exe"
-          PACK=""; [ -n "${{ matrix.pack }}" ] && PACK="--pack ${{ matrix.pack }} --expect-pack ${{ matrix.expect }}"
-          python scripts/e2e_api_check.py --server "$EXE" --models-dir e2e-models --group-photo t1.jpg $PACK ${{ matrix.args }} \
+          PACK=(); [ -n "${{ matrix.pack }}" ] && PACK=(--pack "${{ matrix.pack }}" --expect-pack "${{ matrix.expect }}")
+          python scripts/e2e_api_check.py --server "$EXE" --models-dir e2e-models --group-photo t1.jpg "${PACK[@]}" ${{ matrix.args }} \
             --report "report-${{ matrix.os }}-${{ matrix.pack || 'app' }}.json" --save-embeddings "embeddings-${{ matrix.os }}-${{ matrix.pack || 'app' }}.npz"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -196,6 +205,7 @@ jobs:
   installer:
     name: Installer (${{ matrix.os }})
     needs: app
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
