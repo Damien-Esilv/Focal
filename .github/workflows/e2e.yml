@@ -172,6 +172,24 @@ jobs:
           fail-on-cache-miss: true
       - run: python scripts/ci/directml_check.py --models-dir e2e-models
 
+  tmp-openvino:
+    name: Temporary measurement (OpenVINO)
+    needs: models
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache/restore@v4
+        with:
+          path: e2e-models
+          key: ${{ needs.models.outputs.key }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - run: pip install -q "numpy<2.4" onnxruntime-openvino && python scripts/ci/tmp_openvino_shapes.py e2e-models
+
   packs:
     name: ${{ matrix.name }}
     needs: [models, app]
@@ -231,7 +249,7 @@ jobs:
       matrix:
         include:
           - { os: windows-2025, bundles: nsis }
-          - { os: ubuntu-22.04, bundles: deb }
+          - { os: ubuntu-22.04, bundles: "deb,rpm" }
           - { os: macos-15, bundles: app }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -317,10 +335,14 @@ jobs:
           sudo apt-get install -y ./src-tauri/target/release/bundle/deb/*.deb
           xvfb-run -a dbus-run-session focal-desktop > desktop.log 2>&1 &
           python scripts/e2e_api_check.py --app-data-dir "$HOME/.local/share/com.damienesilv.focal" --group-photo t1.jpg --report report-installer-linux.json || { cat desktop.log; exit 1; }
-          pkill -f focal-desktop; sleep 3
+          pkill -x focal-desktop; sleep 4  # like a crash: the server must stop by itself
           if pgrep -f focal-server/focal-server; then echo "::error::focal-server is still running after closing Focal"; exit 1; fi
           sudo apt-get remove -y focal
           test ! -e /usr/bin/focal-desktop
+
+      - name: Same with the .rpm on the latest Fedora
+        if: runner.os == 'Linux'
+        run: docker run --rm --init -v "$PWD:/repo" fedora:latest bash /repo/scripts/ci/fedora_check.sh
 
       - name: Launch and search photos (macOS)
         if: runner.os == 'macOS'
