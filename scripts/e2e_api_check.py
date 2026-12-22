@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 from pillow_heif import register_heif_opener
 
 # Relative boxes (x1, y1, x2, y2) of two people on the public sample photo `t1.jpg` (6 faces)
@@ -439,6 +439,11 @@ class Suite:
             assert len(found) == gallery.expected(who), (
                 f"person {who}: {len(found)} photos instead of {gallery.expected(who)}: {found}"
             )
+            # Same picture in other formats, one stored rotated: the face must be found at the same place
+            boxes = {m["filename"]: m["bbox_norm"] for m in self.matches(results, who)}
+            for name in ("tourne.jpg", "IMG_4242.HEIC"):
+                gap = max(abs(a - b) for a, b in zip(boxes[name], boxes["IMG_0001.JPG"]))
+                assert gap < 0.03, f"person {who}: face at {boxes[name]} in {name}, {boxes['IMG_0001.JPG']} in the same JPEG"
         st = self.status()["model"]
         self.r.metrics["provider"] = st["active_provider"]
         if self.args.expect_provider:
@@ -467,6 +472,30 @@ class Suite:
                 assert f.read() == data, f"original photo modified: {rel}"
         return f"{n} files exported with GPS, originals untouched"
 
+    def check_tags(self) -> str:
+        """Names and custom tags written in the exported JPEGs, without losing GPS or touching the originals."""
+        res = self.api.call("POST", f"/api/events/{self.event_id}/results/apply-tags", {"person_id": "all", "custom_tags": ["Été 2026"]})
+        n = 0
+        for who in "AB":
+            entry = self.results["people"][self.people[who]]
+            for m in entry["matches"]:
+                out = Path(entry["folder_path"]) / m["filename"]
+                if out.suffix.lower() not in (".jpg", ".jpeg"):
+                    continue
+                with Image.open(out) as im:
+                    im.load()
+                    exif = im.getexif()
+                    raw = exif.get(0x9C9E) or b""  # XPKeywords, UTF-16
+                    tags = (raw if isinstance(raw, bytes) else bytes(raw)).decode("utf-16-le").rstrip("\0").split(";")
+                    assert entry["person_name"] in tags and "Été 2026" in tags, f"tags of {out.name}: {tags}"
+                    assert exif.get_ifd(0x8825), f"GPS lost in {out.name}"
+                n += 1
+        assert n and res["tagged"], f"nothing tagged: {res['tagged']} / {n}"
+        for rel, (data, _) in self.gallery.readable.items():
+            with open(win_long(self.gallery.root / rel), "rb") as f:
+                assert f.read() == data, f"original photo modified: {rel}"
+        return f"{n} exported photos tagged, GPS kept, originals untouched"
+
     def check_zip_download(self) -> str:
         code, data, headers = self.api.raw("GET", f"/api/events/{self.event_id}/results/zip?person_id=all")
         assert code == 200, f"HTTP {code}"
@@ -485,10 +514,14 @@ class Suite:
                 for suffix in ("", "?full=true"):
                     code, data, _ = self.api.raw("GET", f"/api/events/{self.event_id}/preview/{name}{suffix}")
                     assert code == 200, f"preview {m['filename']}{suffix} -> HTTP {code}"
-                    Image.open(io.BytesIO(data)).load()
+                    shown = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("L")  # as browsers do
+                    if m["filename"] in ("tourne.jpg", "IMG_4242.HEIC", "IMG_0001.JPG"):  # must all be shown upright
+                        want = np.asarray(self.group.convert("L").resize((90, 62)), dtype=np.float32)
+                        gap = float(np.abs(np.asarray(shown.resize((90, 62)), dtype=np.float32) - want).mean())
+                        assert gap < 12, f"preview of {m['filename']}{suffix} looks wrong (difference {gap:.0f}, size {shown.size})"
                     n += 1
                 self.api.call("GET", f"/api/events/{self.event_id}/photo-info/{name}")
-        return f"{n} previews decoded"
+        return f"{n} previews decoded, rotated photos upright"
 
     def check_clusters(self) -> str:
         res = self.api.call("GET", f"/api/events/{self.event_id}/clusters?mode=all", timeout=300)
@@ -781,6 +814,7 @@ class Suite:
         r.run("group photo as reference", self.check_group_reference)
         if r.run("full search on a difficult folder", self.check_main):
             r.run("export and metadata", self.check_export)
+            r.run("tags in the exported photos", self.check_tags)
         if self.event_id and hasattr(self, "results"):
             r.run("ZIP of the results", self.check_zip_download)
             r.run("previews", self.check_previews)
