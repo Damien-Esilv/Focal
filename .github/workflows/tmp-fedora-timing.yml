@@ -1,0 +1,31 @@
+name: Temporary Fedora timing
+on:
+  push:
+    branches: [test/cross-platform-e2e]
+permissions:
+  contents: read
+jobs:
+  dnf:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: as is, args: "" }
+          - { name: low file limit, args: "--ulimit nofile=1024:4096" }
+    name: dnf ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.5.4 --repo "$GITHUB_REPOSITORY" --pattern '*.rpm'
+          docker run --rm --init ${{ matrix.args }} -v "$PWD:/w" fedora:latest bash -c '
+            ulimit -n
+            P="xorg-x11-server-Xvfb dbus-daemon procps-ng python3.12"
+            t() { local s=$SECONDS; "$@" > /tmp/log 2>&1 || tail -20 /tmp/log; echo "== $((SECONDS-s))s : $*"; grep -E "Total|slow|Curl|mirror" /tmp/log | tail -5; }
+            t dnf makecache
+            t dnf install -y --downloadonly --setopt=install_weak_deps=False /w/*.rpm $P
+            t dnf install -y --setopt=install_weak_deps=False $P
+            t dnf install -y --setopt=install_weak_deps=False /w/*.rpm
+          '
