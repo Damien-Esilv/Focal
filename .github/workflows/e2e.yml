@@ -281,6 +281,15 @@ jobs:
           $app = Start-Process $exe.FullName -PassThru
           python scripts/e2e_api_check.py --app-data-dir (Join-Path $env:APPDATA "com.damienesilv.focal") --group-photo t1.jpg --report report-installer-windows.json
           $code = $LASTEXITCODE
+          $log = Join-Path $env:APPDATA "com.damienesilv.focal/server.log"
+          function Show-Timing($title, $clicked) {
+            Write-Host "$title (seconds after the click)"
+            Get-Process focal-desktop, msedgewebview2, focal-server -ErrorAction SilentlyContinue | Sort-Object StartTime |
+              Select-Object -First 4 | ForEach-Object { Write-Host ("  {0,6:n1} {1}" -f ($_.StartTime - $clicked).TotalSeconds, $_.Name) }
+            Select-String -Path $log -Pattern "Starting Focal server|Uvicorn running" | Select-Object -Last 2 | ForEach-Object { Write-Host "  log: $($_.Line)" }
+            Write-Host "  clicked at $($clicked.ToString('HH:mm:ss'))"
+          }
+          Show-Timing "First start" $app.StartTime
           # Closing the window must also stop the server
           $app.CloseMainWindow() | Out-Null
           if (-not $app.WaitForExit(20000)) { Write-Host "::warning::the window did not close by itself"; $app.Kill() }
@@ -292,6 +301,7 @@ jobs:
           for ($i = 0; $i -lt 60 -and -not (Get-Process focal-server -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
           Start-Sleep 5
           if (-not (Get-Process focal-server -ErrorAction SilentlyContinue)) { Write-Host "::error::Focal did not start again"; $code = 1 }
+          Show-Timing "Second start" $app.StartTime
           $app.Kill()
           Start-Sleep 4
           $left = Get-Process focal-server -ErrorAction SilentlyContinue

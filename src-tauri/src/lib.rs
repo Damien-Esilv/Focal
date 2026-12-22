@@ -215,8 +215,9 @@ fn spawn_sidecar_and_navigate(app: &tauri::AppHandle) -> Result<(), String> {
 
     let handle = app.clone();
     std::thread::spawn(move || {
-        // Allow up to 90s on cold Windows Defender post-update scans; auto-retry once on premature exit
-        match wait_for_server(&handle, port, Duration::from_secs(90)) {
+        // The first start on Windows took 46 s on a GitHub machine: giving up early would show an error on a slow
+        // PC while the server is still starting. A server that exits is noticed at once, and restarted once.
+        match wait_for_server(&handle, port, Duration::from_secs(300)) {
             ServerWaitOutcome::Ready => {
                 if let Some(win) = handle.get_webview_window("main") {
                     if let Ok(url) = format!("http://127.0.0.1:{port}").parse() {
@@ -230,7 +231,7 @@ fn spawn_sidecar_and_navigate(app: &tauri::AppHandle) -> Result<(), String> {
                 let retry_port = find_free_port();
                 if spawn_sidecar_process(&handle, retry_port).is_ok()
                     && matches!(
-                        wait_for_server(&handle, retry_port, Duration::from_secs(60)),
+                        wait_for_server(&handle, retry_port, Duration::from_secs(300)),
                         ServerWaitOutcome::Ready
                     )
                 {
