@@ -1,6 +1,6 @@
 [package]
 name = "focal-desktop"
-version = "1.5.4"
+version = "1.5.5"
 description = "Focal — 100% Local AI Photo Finder (Desktop App)"
 authors = ["Damien"]
 edition = "2021"
