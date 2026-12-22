@@ -994,16 +994,51 @@ body.has-webgl-nebula[data-active-step="1"] .step-theme-navy { background: trans
   100% { transform: translateX(320%); }
 }
 .progress-foot { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-top: 0.9rem; }
-.progress-note {
-  margin: 1rem 0 0;
-  padding-top: 0.85rem;
+.progress-hint {
+  margin-top: 1rem;
+  padding-top: 0.6rem;
   border-top: 1px solid rgba(253, 255, 238, 0.16);
-  font-size: 0.84rem;
-  line-height: 1.5;
   text-align: left;
-  color: rgba(253, 255, 238, 0.82);
 }
-.progress-note-link {
+.progress-hint-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--color-aqua);
+  cursor: pointer;
+}
+.progress-hint-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1;
+}
+.progress-hint-toggle:hover .progress-hint-icon,
+.progress-hint-toggle[aria-expanded="true"] .progress-hint-icon {
+  background: var(--color-aqua);
+  border-color: var(--color-aqua);
+  color: var(--color-navy);
+}
+.progress-hint-body {
+  max-width: 68ch;
+  margin: 0.3rem 0 0;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: rgba(253, 255, 238, 0.86);
+}
+.progress-hint-link {
   padding: 0;
   border: 0;
   background: none;

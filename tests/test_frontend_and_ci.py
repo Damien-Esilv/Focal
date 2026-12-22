@@ -406,3 +406,20 @@ def test_pipeline_job_messages_use_valid_i18n_keys():
     assert not missing_en, f"Pipeline message_key missing in i18n.js en: {sorted(missing_en)}"
 
 
+
+
+def test_cache_setting_is_only_in_the_settings_window():
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    assert html.count('data-i18n="toggle_auto_clear_cache_title"') == 1
+    assert "setting-auto-clear-cache" not in html + "".join(
+        p.read_text(encoding="utf-8") for p in (STATIC_DIR / "js").rglob("*.js")
+    )
+
+
+def test_every_search_detail_has_a_progress_hint():
+    """Standard offers better results; the slower profiles offer more speed. Each text names its profile."""
+    from core.config import FACE_SEARCH_SIZES
+
+    for block in _parse_i18n_blocks():
+        for key in ("progress_hint_better", "progress_hint_faster", *(f"progress_hint_{d}" for d in FACE_SEARCH_SIZES)):
+            assert re.search(rf"^\s*{key}: ", block, re.M), key

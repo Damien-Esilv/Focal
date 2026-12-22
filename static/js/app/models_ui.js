@@ -427,14 +427,18 @@
     container.appendChild(petGroup);
   }
 
+  function showFaceDetailSetting() {
+    $("settings-face-detail-section").scrollIntoView({ block: "center" });
+    $("setting-face-detail").focus({ preventScroll: true });
+  }
+
   async function openSettingsModal(opts = {}) {
     setDrawerOpen(false);
     state.autoBundleNotice = false;
-    const modalAuto = $("modal-auto-clear-cache");
-    const step3Auto = $("setting-auto-clear-cache");
-    if (modalAuto && step3Auto) modalAuto.checked = step3Auto.checked;
     $("settings-modal").classList.remove("hidden");
     syncScrollLock();
+    // At once, then again below: the lists loaded above the setting move it
+    if (opts.scrollTo === "face-detail") showFaceDetailSetting();
     const [, status] = await Promise.all([
       refreshModelsStatus(),
       api("/api/status").catch(() => null),
@@ -455,10 +459,7 @@
         if (hwEl) hwEl.scrollIntoView({ behavior: "smooth", block: "start" });
       });
     } else if (opts && opts.scrollTo === "face-detail") {
-      requestAnimationFrame(() => {
-        $("settings-face-detail-section").scrollIntoView({ behavior: "smooth", block: "center" });
-        $("setting-face-detail").focus({ preventScroll: true });
-      });
+      requestAnimationFrame(showFaceDetailSetting);
     }
   }
 
@@ -481,7 +482,6 @@
   }
 
   async function setAutoClearCacheSetting(enabled) {
-    $("setting-auto-clear-cache").checked = enabled;
     $("modal-auto-clear-cache").checked = enabled;
     try {
       await api("/api/settings", {
@@ -506,9 +506,12 @@
       renderCachedEventsSection();
       showToast(t("toast_all_caches_cleared"));
     });
-    $("setting-auto-clear-cache").addEventListener("change", () => setAutoClearCacheSetting($("setting-auto-clear-cache").checked));
     $("modal-auto-clear-cache").addEventListener("change", () => setAutoClearCacheSetting($("modal-auto-clear-cache").checked));
     $("setting-face-detail").addEventListener("change", () => setFaceDetailSetting($("setting-face-detail").value));
+    $("btn-progress-hint").addEventListener("click", () => {
+      const closed = $("progress-hint-body").classList.toggle("hidden");
+      $("btn-progress-hint").setAttribute("aria-expanded", String(!closed));
+    });
     $("btn-progress-detail").addEventListener("click", () => openSettingsModal({ scrollTo: "face-detail" }));
     $("btn-cancel-model-dl").addEventListener("click", async () => {
       if (state.activeRuntimeDlTask && state.activeRuntimeDlTask.status === "running" && state.activeRuntimeDlTask.task_id) {

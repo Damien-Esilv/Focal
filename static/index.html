@@ -660,14 +660,6 @@
               </select>
               <span class="hint-dark" data-i18n="hint_cluster_mode">Instantly groups recurring unknown faces from cache so you can add them to People in 1 click.</span>
             </div>
-            <label class="toggle-row-dark cache-auto-clear-toggle" for="setting-auto-clear-cache">
-              <input id="setting-auto-clear-cache" type="checkbox" checked />
-              <span class="toggle-track" aria-hidden="true"></span>
-              <span class="toggle-text">
-                <strong data-i18n="toggle_auto_clear_cache_title">Automatically clear cache when closing the application</strong>
-                <span class="hint-dark" data-i18n="toggle_auto_clear_cache_desc">Deletes temporary cache files on exit. Exported folders and reference photos are never touched.</span>
-              </span>
-            </label>
             <div class="cache-actions-row">
               <button id="btn-clear-cache" class="btn-danger-light" type="button" data-i18n="btn_clear_cache">Clear cache</button>
             </div>
@@ -716,10 +708,16 @@
               <button id="btn-cancel-job" class="btn-danger-light" type="button" data-i18n="btn_cancel">Cancel</button>
             </div>
           </div>
-          <p id="progress-detail-note" class="progress-note hidden">
-            <span data-i18n="progress_detail_note">Small faces in the background?</span>
-            <button id="btn-progress-detail" class="progress-note-link" type="button" data-i18n="progress_detail_link">Open the setting</button>
-          </p>
+          <div id="progress-hint" class="progress-hint hidden">
+            <button id="btn-progress-hint" class="progress-hint-toggle" type="button" aria-expanded="false" aria-controls="progress-hint-body">
+              <span id="progress-hint-title" data-i18n="progress_hint_better">Get better results</span>
+              <span class="progress-hint-icon" aria-hidden="true">i</span>
+            </button>
+            <p id="progress-hint-body" class="progress-hint-body hidden">
+              <span id="progress-hint-text" data-i18n="progress_hint_standard"></span>
+              <button id="btn-progress-detail" class="progress-hint-link" type="button" data-i18n="progress_hint_link">Change the profile</button>
+            </p>
+          </div>
         </div>
 
         <!-- Results Header -->

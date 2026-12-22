@@ -13,11 +13,9 @@
     ]);
     state.events = events;
     state.people = people;
-    const autoClearEl = $("setting-auto-clear-cache");
     const modalAutoClearEl = $("modal-auto-clear-cache");
     if (settings) {
       const autoOn = settings.auto_clear_cache_on_exit !== false;
-      if (autoClearEl) autoClearEl.checked = autoOn;
       if (modalAutoClearEl) modalAutoClearEl.checked = autoOn;
       $("setting-face-detail").value = settings.face_search_detail || "standard";
     }

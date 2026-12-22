@@ -1103,6 +1103,20 @@
     return snap.message || "";
   }
 
+  /** Profile of the running face search: how to find more people, or how to go faster. Empty = no hint. */
+  function renderProgressHint(detail) {
+    $("progress-hint").classList.toggle("hidden", !detail);
+    if (!detail) return;
+    const texts = {
+      "progress-hint-title": detail === "standard" ? "progress_hint_better" : "progress_hint_faster",
+      "progress-hint-text": `progress_hint_${detail}`,
+    };
+    for (const [id, key] of Object.entries(texts)) {
+      $(id).dataset.i18n = key; // also follows a change of language
+      $(id).textContent = t(key);
+    }
+  }
+
   function updateProgressUI(snap) {
     $("progress-message").innerHTML = formatFixedDigitsHtml(formatJobMessage(snap));
     const isActive = snap.status !== "completed" && snap.status !== "cancelled" && snap.status !== "error";
@@ -1119,8 +1133,7 @@
     $("progress-box").classList.toggle("is-downloading", isDownloading);
     $("progress-box").classList.toggle("is-scanning", isScanning);
     updateProgressEta(snap, isActive);
-    // Only while faces are searched, and only if a more detailed search exists
-    $("progress-detail-note").classList.toggle("hidden", !isActive || !snap.face_detail || snap.face_detail === "max");
+    renderProgressHint(isActive ? snap.face_detail : "");
 
     const curIdx = PHASE_ORDER.indexOf(snap.phase);
     document.querySelectorAll(".phase-chip").forEach((chip) => {
@@ -1143,7 +1156,7 @@
     document.querySelectorAll(".phase-chip").forEach((chip) => chip.classList.remove("active", "done"));
     $("progress-box").classList.remove("hidden", "is-scanning");
     $("progress-box").classList.add("is-downloading");
-    $("progress-detail-note").classList.add("hidden");
+    renderProgressHint("");
     $("results-not-run").classList.add("hidden");
   }
 
