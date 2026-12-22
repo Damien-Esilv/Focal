@@ -313,3 +313,21 @@ def test_previews_do_not_list_the_whole_folder_each_time(tmp_path: Path, monkeyp
     assert shared.resolve_event_photo_path(ev, "new.jpg") is not None
     assert shared.resolve_event_photo_path(ev, "2_0.jpg") == (tmp_path / "jour 1" / "2_0.jpg").resolve()
     assert shared.resolve_event_photo_path(ev, "2_1.jpg") is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links")
+def test_linux_libraries_are_not_installed_twice(tmp_path: Path) -> None:
+    from scripts.build_sidecar import merge_linked_libraries
+
+    libs = tmp_path / "scipy.libs"
+    libs.mkdir()
+    (libs / "libblas-1.so.3").write_bytes(b"12345")
+    (libs / "libonly.so").write_bytes(b"1")
+    (tmp_path / "libblas-1.so.3").symlink_to("scipy.libs/libblas-1.so.3")
+    (tmp_path / "libssl.so.3").write_bytes(b"ssl")
+    (tmp_path / "libz.so").symlink_to("libssl.so.3")
+    assert merge_linked_libraries(tmp_path) == 5
+    assert not (tmp_path / "libblas-1.so.3").is_symlink()
+    assert (tmp_path / "libblas-1.so.3").read_bytes() == b"12345"
+    assert not (libs / "libblas-1.so.3").exists()
+    assert (libs / "libonly.so").exists() and (tmp_path / "libz.so").is_symlink()

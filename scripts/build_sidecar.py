@@ -149,6 +149,22 @@ def _should_expect_directml() -> bool:
         return False
 
 
+def merge_linked_libraries(internal: Path) -> int:
+    """
+    Linux: PyInstaller links `_internal/libx.so` to `_internal/<package>.libs/libx.so`, and Tauri copies both files
+    in the installers (150 MB). Keep only the first one: it is in LD_LIBRARY_PATH, so every library finds it.
+    """
+    freed = 0
+    for link in internal.glob("*.so*"):
+        if not link.is_symlink():
+            continue
+        target = link.resolve()
+        if target.is_file() and target.parent.parent == internal.resolve() and target.parent.name.endswith(".libs"):
+            freed += target.stat().st_size
+            os.replace(target, link)
+    return freed
+
+
 def build_sidecar() -> Path:
     ext = ".exe" if sys.platform == "win32" else ""
     sep = ";" if sys.platform == "win32" else ":"
@@ -223,6 +239,10 @@ def build_sidecar() -> Path:
         shutil.rmtree(RESOURCES_DIR)
     RESOURCES_DIR.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(built_dir, RESOURCES_DIR, symlinks=True)
+
+    if sys.platform.startswith("linux"):
+        freed = merge_linked_libraries(RESOURCES_DIR / "_internal")
+        print(f"[Focal] {freed / 1e6:.0f} MB of libraries will not be installed twice.")
 
     pruned = prune_sidecar_bundle(RESOURCES_DIR)
     if pruned:
