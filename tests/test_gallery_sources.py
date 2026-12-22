@@ -150,3 +150,36 @@ def test_kept_cache_survives_closing_but_not_a_manual_clear(tmp_path, monkeypatc
     assert [p.name for p in (tmp_path / "cache").iterdir()] == ["kept"]
     storage.clear_all_caches()
     assert not list((tmp_path / "cache").iterdir())
+
+
+def test_commas_inside_srcset_addresses():
+    wix = "https://static.wixstatic.com/media/ab_1.jpg/v1/fill/w_288,h_162,blur_2/ab_1.jpg"
+    fmt = "https://format.creatorcdn.com/x/0,0,2500,1667,2500,1667/a.jpg?hmac=1&2500"
+    parsed = scraper._parse_srcset_candidates(f"{wix} 1.5x, {fmt} 2500w 1667h", "https://p.example/")
+    assert parsed == [(1500, wix), (2500, fmt)]
+    for compact in ("a.jpg 1x,b.jpg 2x", "a.jpg 1x, b.jpg 2x,", "https://p.example/a.jpg,https://p.example/b.jpg 2x"):
+        assert [u for _, u in scraper._parse_srcset_candidates(compact, "https://p.example/")] == ["https://p.example/a.jpg", "https://p.example/b.jpg"]
+
+
+def test_wix_gallery_lists_photos_that_are_not_displayed_yet():
+    media = "https://static.wixstatic.com/media/"
+    item = '{{"isSecure":{},"metaData":{{"fileName":"DSC.jpg"}},"mediaUrl":"{}"}}'
+    items = ",".join([item.format("false", "a_1.jpg"), item.format("false", "a_2.jpg"), item.format("true", "locked.jpg"), item.format("false", "clip.mp4")])
+    html = f'<img src="{media}a_1.jpg/v1/fill/w_80,h_60/a_1.jpg"><script>{{"items":[{items}]}}</script>'
+    urls = scraper.extract_image_urls_from_html(html, "https://photographer.example/")
+    assert [scraper.get_original_url_candidates(u)[0] for u in urls] == [media + "a_1.jpg", media + "a_2.jpg"]
+
+
+def test_showit_keeps_each_photo_once_in_its_largest_size():
+    base = "https://static.showit.co"
+    html = f'<img src="{base}/400/K/1/a.jpg"><img src="{base}/1200/K/1/a.jpg">'
+    urls = scraper.extract_image_urls_from_html(html, "https://photographer.example/")
+    assert urls == [f"{base}/1200/K/1/a.jpg"]
+    assert scraper.get_original_url_candidates(urls[0]) == [f"{base}/2400/K/1/a.jpg", urls[0]]
+
+
+def test_pixpa_reads_the_gallery_data():
+    html = r'<img src="https://px.pixpa.com/logo.png"><script>window.total_data=[{"originalpath":"https:\/\/px.pixpa.com\/S\/rs:fit:2560:0\/x","filename":"IMG 1.jpg"},{"originalpath":"https:\/\/px.pixpa.com\/T\/y","filename":"film.mp4"}]</script>'
+    assert scraper.extract_image_urls_from_html(html, "https://photographer.example/") == ["https://px.pixpa.com/S/rs:fit:2560:0/x#focal_name=IMG%201.jpg"]
+    shown = "https://px-web-images-v2.pixpa.com/S/rs:fit:1500:0/q:80/czM6Ly9h"  # other Pixpa pages: no data, no extension
+    assert scraper.extract_image_urls_from_html(f'<img src="{shown}">', "https://photographer.example/") == [shown]

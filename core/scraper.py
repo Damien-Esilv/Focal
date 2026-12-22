@@ -9,7 +9,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -53,6 +53,9 @@ _JSON_IMAGE_URL_RE = re.compile(
     r'"(?:original|orig|full|full_url|fullUrl|large|hd|url|src|image|highRes|downloadUrl)"\s*:\s*"(https?://[^"\\]+|/[^"\\]+\.(?:jpe?g|png|webp))"',
     re.I,
 )
+# "url 800w, url 2x": an address may itself contain commas (Wix, Format, Cloudinary), so only a comma that is
+# followed by a space, or by another address, ends it
+_SRCSET_ITEM_RE = re.compile(r"[\s,]*((?:(?!,(?:\s|$|https?://|//))\S)+)([^,]*)", re.I)
 _CSS_BG_RE = re.compile(r"background-image\s*:\s*url\((['\"]?)([^)'\"]+)\1\)", re.I)
 
 _TIER_BEST = "best"
@@ -109,7 +112,7 @@ def _is_image_url(url: str, *, allow_cdn_hint: bool = False) -> bool:
         if _CDN_IMAGE_QUERY_RE.search(url):
             return True
         host = (parsed.hostname or "").lower()
-        if any(cdn in host for cdn in ("googleusercontent.com", "cloudinary.com", "imgix.net", "pixieset.com", "smugmug.com")):
+        if any(cdn in host for cdn in ("googleusercontent.com", "cloudinary.com", "imgix.net", "pixieset.com", "smugmug.com", "px-web-images-v2.pixpa.com")):
             return True
     return False
 
@@ -121,19 +124,14 @@ def _is_excluded(url: str) -> bool:
 
 def _parse_srcset_candidates(srcset: str, base_url: str) -> list[tuple[int, str]]:
     items: list[tuple[int, str]] = []
-    for part in srcset.split(","):
-        tokens = part.strip().split()
-        if not tokens:
-            continue
-        candidate = _safe_urljoin(base_url, tokens[0])
+    for raw, descriptor in _SRCSET_ITEM_RE.findall(srcset):
+        candidate = _safe_urljoin(base_url, raw)
         if not candidate:
             continue
         width = 0
-        if len(tokens) > 1:
-            m = re.match(r"(\d+)(w|x)", tokens[1].lower())
-            if m:
-                val = int(m.group(1))
-                width = val * 1000 if m.group(2) == "x" else val
+        m = re.match(r"\s*(\d+(?:\.\d+)?)(w|x)", descriptor.lower())
+        if m:
+            width = int(float(m.group(1)) * (1000 if m.group(2) == "x" else 1))
         if _is_image_url(candidate, allow_cdn_hint=True) and not _is_excluded(candidate):
             items.append((width, candidate))
     items.sort(key=lambda pair: pair[0])
@@ -198,6 +196,45 @@ def _classify_tier(rank: int) -> str:
     if rank >= 1150:
         return _TIER_HIGH
     return _TIER_STANDARD
+
+
+_WIX_MEDIA_RE = re.compile(r"^https?://static\.wixstatic\.com/media/([^/?#]+)")
+_WIX_GALLERY_ITEM_RE = re.compile(r'"isSecure":(true|false)(?:(?!"isSecure":).)*?"mediaUrl":"([^"/\\]+)"', re.S)
+_SHOWIT_RE = re.compile(r"^(https?://static\.showit\.co)/(\d+)/(.+)$")
+_PIXPA_ITEM_RE = re.compile(r'"originalpath":"(https:[^"]+)"(?:(?!"originalpath":).)*?"filename":"([^"]*)"', re.S)
+
+
+def _complete_site_builder_gallery(html: str, urls: list[str]) -> list[str]:
+    """
+    Wix, Showit and Pixpa show few photos, or small ones, in the tags; the page's own data lists the rest.
+    Also drops the same photo shown in several sizes.
+    """
+    if "pixpa.com" in html:
+        listed = {
+            raw.replace("\\/", "/"): name
+            for raw, name in _PIXPA_ITEM_RE.findall(html.replace('\\"', '"'))
+            if Path(name.lower()).suffix in IMAGE_EXTS
+        }
+        if listed:
+            return [f"{url}#focal_name={quote(name)}" for url, name in listed.items()]
+
+    if "static.wixstatic.com" in html:
+        urls = urls + [
+            f"https://static.wixstatic.com/media/{name}"
+            for secure, name in _WIX_GALLERY_ITEM_RE.findall(html)
+            if secure == "false" and Path(name.lower()).suffix in IMAGE_EXTS
+        ]
+
+    best: dict[str, tuple[int, str]] = {}
+    for url in urls:
+        key, width = url, 0
+        if m := _WIX_MEDIA_RE.match(url):
+            key = m.group(1)
+        elif m := _SHOWIT_RE.match(url):
+            key, width = m.group(3), int(m.group(2))
+        if key not in best or width > best[key][0]:
+            best[key] = (width, url)
+    return [url for _, url in best.values()]
 
 
 def _extract_variants_and_urls(
@@ -363,6 +400,8 @@ def _extract_variants_and_urls(
                 remapped.append(picked)
         if remapped:
             urls = remapped
+
+    urls = _complete_site_builder_gallery(html, urls)
 
     # Detect whether this site genuinely offers multiple quality options
     tier_counts: dict[str, set[str]] = {_TIER_BEST: set(), _TIER_HIGH: set(), _TIER_STANDARD: set()}
@@ -1217,6 +1256,11 @@ def get_original_url_candidates(url: str) -> list[str]:
         # Wix -> the uploaded file, before /v1/fill/w_...,blur_2/
         if host == "static.wixstatic.com" and "/v1/" in path:
             _add(urlunparse((parsed.scheme, parsed.netloc, path.split("/v1/", 1)[0], "", "", "")))
+
+        # Showit -> the largest size it serves
+        showit = _SHOWIT_RE.match(clean_url)
+        if showit and int(showit.group(2)) < 2400:
+            _add(f"{showit.group(1)}/2400/{showit.group(3)}")
 
         # 5. Shopify CDN -> remove _800x / _large suffix
         if "cdn.shopify.com" in host and _SHOPIFY_SIZE_RE.search(path):
