@@ -109,7 +109,8 @@ Focal/
 ├── src-tauri/                    # Tauri v2 Rust desktop shell, splash screen & lifecycle manager
 ├── .github/workflows/
 │   ├── ci.yml                    # Parallel CI (lint/static, pytest, Rust cargo check)
-│   └── release.yml               # Multi-platform desktop release builds (Mac ARM/Intel, Win, Linux)
+│   ├── e2e.yml                   # Builds the installers once per OS, then tests them on fresh machines
+│   └── release.yml               # Publishes the installers tested by e2e.yml (Mac ARM/Intel, Win, Linux)
 ├── install.sh / start.sh         # macOS & Linux bilingual auto-setup & browser launcher
 ├── install.bat / Launch Focal.*  # Windows bilingual auto-setup & silent launcher
 ├── app.py                        # Local FastAPI entry point, static mounts & lifecycle watchdog

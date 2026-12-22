@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from pydantic import BaseModel
 import core.storage as storage
 from core.config import DEFAULT_OUTPUT_DIR
 from core.media_loader import open_pil_image
-from core.scraper import collect_local_images
+from core.scraper import build_local_photo_map
 
 
 class LocationPayload(BaseModel):
@@ -165,7 +166,7 @@ class RuntimePromptStatePayload(BaseModel):
 
 
 def safe_child_path(base_dir: Path, filename: str) -> Path:
-    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
         raise HTTPException(status_code=400, detail="Nom de fichier invalide.")
     resolved = (base_dir / filename).resolve()
     if resolved.parent != base_dir.resolve():
@@ -439,6 +440,35 @@ def render_cluster_avatar_cached(event_id: str, src_path: Path, bbox_norm: list[
     return data
 
 
+_PHOTO_MAP_SECONDS = 60.0
+_photo_map_lock = threading.Lock()
+_photo_map_cache: tuple[str, float, dict[str, Path], dict[str, Path]] | None = None
+
+
+def _find_local_photo(folder: Path, filename: str) -> Path | None:
+    """
+    Photo of a local folder by display name, or by file name for results saved by older versions.
+    The folder is listed once for a whole page of previews (0.4 s each for 5000 photos otherwise).
+    """
+    global _photo_map_cache
+    with _photo_map_lock:
+        for fresh in (False, True):
+            cached = _photo_map_cache
+            if fresh or cached is None or cached[0] != str(folder) or time.monotonic() - cached[1] > _PHOTO_MAP_SECONDS:
+                by_name = build_local_photo_map(str(folder))
+                by_file: dict[str, Path] = {}
+                for path in by_name.values():
+                    by_file.setdefault(path.name, path)
+                cached = _photo_map_cache = (str(folder), time.monotonic(), by_name, by_file)
+                fresh = True
+            found = cached[2].get(filename) or cached[3].get(filename)
+            if found is not None and found.is_file():
+                return found
+            if fresh or time.monotonic() - cached[1] < 2.0:
+                return None
+    return None
+
+
 def resolve_event_photo_path(
     ev: dict[str, Any],
     filename: str,
@@ -477,9 +507,9 @@ def resolve_event_photo_path(
 
     if src_folder and src_folder.exists() and src_folder.is_dir():
         try:
-            for p in collect_local_images(str(src_folder)):
-                if p.name == filename:
-                    return p
+            found = _find_local_photo(src_folder, filename)
+            if found:
+                return found
         except OSError:
             pass
 

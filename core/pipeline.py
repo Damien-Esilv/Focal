@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -29,7 +30,7 @@ from core.model_hub import (
     pet_reid_id_for_variant,
 )
 from core.pet_engine import COLLAR_DIM, pet_engine, resolve_pet_references
-from core.scraper import collect_local_images, download_images, extract_image_urls_with_session
+from core.scraper import build_local_photo_map, download_images, extract_image_urls_with_session
 from core.storage import (
     build_event_source_signature,
     clear_event_cache,
@@ -52,8 +53,17 @@ from core.storage import (
 )
 
 
+def _photo_signature(path: Path) -> str:
+    """Cheap identity of a photo's content, so a replaced file is never matched with its old faces."""
+    try:
+        st = path.stat()
+        return f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return ""
+
+
 def index_event_media(
-    photo_paths: list[Path],
+    photo_paths: list[Path] | dict[str, Path],
     cache_npz: Path,
     *,
     include_humans: bool,
@@ -66,7 +76,10 @@ def index_event_media(
     """
     Incrementally index human faces and/or individual pets in a single image-decode pass.
     Preserves already-indexed human faces when adding pet indexing later (and vice-versa).
+    Photos are cached under their display name (the dict key, or the file name for a plain list).
     """
+    photos: dict[str, Path] = photo_paths if isinstance(photo_paths, dict) else {p.name: p for p in photo_paths}
+    signatures = {name: _photo_signature(p) for name, p in photos.items()}
     existing = None if force_reindex else engine.load_index(cache_npz)
     if existing is not None:
         indexed_files: list[str] = list(existing["indexed_files"])
@@ -140,17 +153,45 @@ def index_event_media(
         pet_collar_strengths = []
 
     file_idx_by_name: dict[str, int] = {name: i for i, name in enumerate(indexed_files)}
-    human_known = set(indexed_files) if "human" in indexed_modes else set()
-    pet_known = set(indexed_files) if "pet" in indexed_modes else set()
+    # Per photo: content signature, and what was searched in it ("h" humans, "p" pets)
+    default_modes = ("h" if "human" in indexed_modes else "") + ("p" if "pet" in indexed_modes else "")
+    file_signatures: list[str] = list((existing or {}).get("file_signatures") or [""] * len(indexed_files))
+    file_modes: list[str] = list((existing or {}).get("file_modes") or [default_modes] * len(indexed_files))
+    if "pet" not in indexed_modes:
+        file_modes = [m.replace("p", "") for m in file_modes]
 
-    work_items: list[tuple[Path, bool, bool]] = []
-    for p in photo_paths:
-        need_h = include_humans and (p.name not in human_known)
-        need_p = include_pets and (p.name not in pet_known)
+    # Same name but other content (folder changed, file replaced): forget what was detected before
+    stale_idx = {
+        i
+        for name, i in file_idx_by_name.items()
+        if signatures.get(name) and file_signatures[i] and file_signatures[i] != signatures[name]
+    }
+    if stale_idx:
+        for i in stale_idx:
+            file_modes[i] = ""
+        face_rows = [i for i, f in enumerate(face_file_indices) if f not in stale_idx]
+        face_file_indices, face_embs, face_bboxes, face_bboxes_norm, face_scores, face_sharpness, face_frontality = (
+            [col[i] for i in face_rows]
+            for col in (face_file_indices, face_embs, face_bboxes, face_bboxes_norm, face_scores, face_sharpness, face_frontality)
+        )
+        pet_rows = [i for i, f in enumerate(pet_file_indices) if f not in stale_idx]
+        pet_file_indices, pet_embs, pet_bboxes, pet_bboxes_norm, pet_scores, pet_collar_hists, pet_collar_strengths = (
+            [col[i] for i in pet_rows]
+            for col in (pet_file_indices, pet_embs, pet_bboxes, pet_bboxes_norm, pet_scores, pet_collar_hists, pet_collar_strengths)
+        )
+    for name, i in file_idx_by_name.items():
+        file_signatures[i] = signatures.get(name) or file_signatures[i]
+    human_known = {name for name, i in file_idx_by_name.items() if "h" in file_modes[i]}
+    pet_known = {name for name, i in file_idx_by_name.items() if "p" in file_modes[i]}
+
+    work_items: list[tuple[str, Path, bool, bool]] = []
+    for name, p in photos.items():
+        need_h = include_humans and (name not in human_known)
+        need_p = include_pets and (name not in pet_known)
         if need_h or need_p:
-            work_items.append((p, need_h, need_p))
+            work_items.append((name, p, need_h, need_p))
 
-    total = len(photo_paths)
+    total = len(photos)
     done_count = total - len(work_items)
     if on_progress and total > 0:
         on_progress(done_count, total, "Cache loaded" if done_count else "Starting")
@@ -163,6 +204,8 @@ def index_event_media(
             modes_out.add("pet")
         return {
             "indexed_files": indexed_files,
+            "file_signatures": file_signatures,
+            "file_modes": file_modes,
             "indexed_modes": sorted(modes_out),
             "pet_variant": pet_variant,
             "face_file_indices": np.array(face_file_indices, dtype=np.int32),
@@ -196,6 +239,8 @@ def index_event_media(
         if include_pets:
             active_providers.append(pet_engine.active_provider)
         is_cpu_inference = bool(active_providers) and all(p == "CPUExecutionProvider" for p in active_providers)
+        if include_pets and getattr(pet_engine, "detector_provider", "") == "CPUExecutionProvider":
+            is_cpu_inference = True  # the pet detector fills the CPU even when faces run on the GPU
         prev_cv2_threads: int | None = None
         if is_cpu_inference:
             workers = 1 if phys_cores <= 4 else 2
@@ -208,7 +253,7 @@ def index_event_media(
         else:
             workers = max(2, min(6, int(engine.hardware.get("decode_workers", 4))))
             queue_cap = max(2, min(4, workers))
-        decoded_q: queue.Queue[tuple[Path, bool, bool, np.ndarray | None] | None] = queue.Queue(maxsize=queue_cap)
+        decoded_q: queue.Queue[tuple[str, bool, bool, np.ndarray | None] | None] = queue.Queue(maxsize=queue_cap)
         stop_producers = threading.Event()
         work_iter = iter(work_items)
         iter_lock = threading.Lock()
@@ -219,7 +264,7 @@ def index_event_media(
                     break
                 with iter_lock:
                     try:
-                        p, nh, np_ = next(work_iter)
+                        name, p, nh, np_ = next(work_iter)
                     except StopIteration:
                         break
                 bgr_img = FaceEngine.load_image_bgr(p)
@@ -227,7 +272,7 @@ def index_event_media(
                     if cancel_event and cancel_event.is_set():
                         return
                     try:
-                        decoded_q.put((p, nh, np_, bgr_img), timeout=0.1)
+                        decoded_q.put((name, nh, np_, bgr_img), timeout=0.1)
                         break
                     except queue.Full:
                         continue
@@ -258,13 +303,15 @@ def index_event_media(
                     continue
                 if item is None:
                     break
-                path, need_h, need_p, bgr = item
-                if path.name in file_idx_by_name:
-                    file_idx = file_idx_by_name[path.name]
+                photo_name, need_h, need_p, bgr = item
+                if photo_name in file_idx_by_name:
+                    file_idx = file_idx_by_name[photo_name]
                 else:
                     file_idx = len(indexed_files)
-                    indexed_files.append(path.name)
-                    file_idx_by_name[path.name] = file_idx
+                    indexed_files.append(photo_name)
+                    file_signatures.append(signatures[photo_name])
+                    file_modes.append("")
+                    file_idx_by_name[photo_name] = file_idx
 
                 if need_h and human_app is not None:
                     faces = engine._extract_faces_from_bgr(human_app, bgr)
@@ -288,15 +335,23 @@ def index_event_media(
                         pet_collar_hists.append(np.asarray(pet["collar_hist"], dtype=np.float32))
                         pet_collar_strengths.append(float(pet["collar_strength"]))
 
+                file_modes[file_idx] = "".join(sorted(set(file_modes[file_idx]) | ({"h"} if need_h else set()) | ({"p"} if need_p else set())))
                 dirty = True
                 done_count += 1
                 if on_progress:
-                    on_progress(done_count, total, path.name)
+                    on_progress(done_count, total, photo_name)
                 if done_count % 200 == 0:
                     engine.save_index(cache_npz, _build_snapshot())
         finally:
             stop_producers.set()
-            watcher.join(timeout=2.0)
+            # After a cancel or an error the queue is still full: empty it so the watcher can finish,
+            # otherwise its thread stays blocked for ever with several decoded photos in memory.
+            give_up_at = time.monotonic() + 10.0  # e.g. a network drive that stopped answering
+            while watcher.is_alive() and time.monotonic() < give_up_at:
+                try:
+                    decoded_q.get(timeout=0.05)
+                except queue.Empty:
+                    pass
             if prev_cv2_threads is not None:
                 try:
                     cv2.setNumThreads(prev_cv2_threads)
@@ -732,8 +787,7 @@ class PipelineManager:
             if job.mode == "rematch":
                 is_zip_src = source_type == "folder" and bool(source) and Path(source).expanduser().suffix.lower() == ".zip"
                 if source_type == "folder" and source and not is_zip_src:
-                    local_paths = collect_local_images(source)
-                    photo_map = {p.name: p for p in local_paths}
+                    photo_map = build_local_photo_map(source)
                 else:
                     if not is_event_download_complete(event["id"]):
                         clear_event_cache(event["id"])
@@ -761,16 +815,15 @@ class PipelineManager:
                 if (job.force_reindex or index_data is None or needs_bbox_refresh or missing_mode) and photo_map:
                     if job.force_reindex or needs_bbox_refresh:
                         emb_cache_path.unlink(missing_ok=True)
-                    photo_list = list(photo_map.values())
                     job.update(
                         phase="index",
                         message="Running AI analysis from cached photos…",
                         message_key="job_msg_index_cache",
                         current=0,
-                        total=len(photo_list),
+                        total=len(photo_map),
                     )
                     index_data = index_event_media(
-                        photo_list,
+                        photo_map,
                         emb_cache_path,
                         include_humans=include_humans,
                         include_pets=include_pets,
@@ -879,10 +932,9 @@ class PipelineManager:
                             current=0,
                             total=0,
                         )
-                        local_paths = collect_local_images(source)
-                        if not local_paths:
+                        photo_map = build_local_photo_map(source)
+                        if not photo_map:
                             raise ValueError("Aucune photo trouvée dans le dossier source.")
-                        photo_map = {p.name: p for p in local_paths}
                 else:
                     known_subs = event.get("subgalleries") or []
                     selected_subs = event.get("selected_subgalleries")
@@ -982,16 +1034,15 @@ class PipelineManager:
                         photo_map = {p.name: p for p in downloaded}
 
                 # 2. Index faces & pets (cached incrementally)
-                photo_list = list(photo_map.values())
                 job.update(
                     phase="index",
                     message="Loading local AI models…",
                     message_key="job_msg_load_models",
                     current=0,
-                    total=len(photo_list),
+                    total=len(photo_map),
                 )
                 index_data = index_event_media(
-                    photo_list,
+                    photo_map,
                     get_event_embeddings_path(event["id"]),
                     include_humans=include_humans,
                     include_pets=include_pets,

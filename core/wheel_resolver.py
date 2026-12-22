@@ -23,7 +23,14 @@ def _numpy_major() -> int:
 
 def _parse_ver_tuple(ver_str: str) -> tuple[int, ...] | None:
     cleaned = str(ver_str or "").strip()
-    if not cleaned or re.search(r"(a|b|rc|dev|post)", cleaned, re.I):
+    if not cleaned:
+        return None
+    post_num: int | None = None
+    m_post = re.search(r"\.post(\d+)$", cleaned, re.I)
+    if m_post:
+        post_num = int(m_post.group(1))
+        cleaned = cleaned[: m_post.start()]
+    if re.search(r"(a|b|rc|dev)", cleaned, re.I):
         return None
     parts = cleaned.split(".")
     nums: list[int] = []
@@ -31,7 +38,21 @@ def _parse_ver_tuple(ver_str: str) -> tuple[int, ...] | None:
         if not p.isdigit():
             return None
         nums.append(int(p))
-    return tuple(nums) if nums else None
+    if not nums:
+        return None
+    if post_num is not None:
+        nums.append(post_num)
+    return tuple(nums)
+
+
+def _within_bounds(
+    vt: tuple[int, ...],
+    bounds: tuple[tuple[int, ...], tuple[int, ...]] | None,
+) -> bool:
+    if bounds is None:
+        return True
+    min_v, max_v = bounds
+    return min_v <= vt[: len(min_v)] and vt[: len(max_v)] < max_v
 
 
 def _version_bounds_for_package(pkg_name: str, numpy_major: int) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
@@ -150,33 +171,43 @@ def _resolve_pep503_wheel(
 ) -> dict[str, Any]:
     base = index_url.rstrip("/") + "/"
     pkg_url = urllib.parse.urljoin(base, f"{pkg_name}/")
-    resp = http_get(pkg_url, timeout=25)
-    resp.raise_for_status()
-    html = resp.text or ""
-    links = re.findall(r'href=["\']([^"\']+\.whl(?:#sha256=[0-9a-fA-F]+)?)["\']', html)
     norm_pkg = pkg_name.lower().replace("-", "_")
-    candidates: list[tuple[tuple[int, ...], tuple[int, int, int], dict[str, Any]]] = []
-    for href in links:
-        url_no_frag, _, frag = href.partition("#")
-        sha256 = frag.split("=", 1)[1].lower() if frag.lower().startswith("sha256=") else ""
-        fname = Path(urllib.parse.unquote(urllib.parse.urlparse(url_no_frag).path)).name
-        if not fname.lower().startswith(norm_pkg + "-"):
-            continue
-        parts = fname[:-4].split("-")
-        ver_t = _parse_ver_tuple(parts[1]) if len(parts) >= 5 else None
-        if ver_t is None:
-            continue
-        if version_bounds is not None:
-            min_v, max_v = version_bounds
-            if not (min_v <= ver_t < max_v):
+
+    def _collect_from(target_url: str) -> list[tuple[tuple[int, ...], tuple[int, int, int], dict[str, Any]]]:
+        resp = http_get(target_url, timeout=25)
+        resp.raise_for_status()
+        html = resp.text or ""
+        links = re.findall(r'href=["\']([^"\']+\.whl(?:#sha256=[0-9a-fA-F]+)?)["\']', html)
+        found: list[tuple[tuple[int, ...], tuple[int, int, int], dict[str, Any]]] = []
+        for href in links:
+            url_no_frag, _, frag = href.partition("#")
+            sha256 = frag.split("=", 1)[1].lower() if frag.lower().startswith("sha256=") else ""
+            fname = Path(urllib.parse.unquote(urllib.parse.urlparse(url_no_frag).path)).name
+            if not fname.lower().startswith(norm_pkg + "-"):
                 continue
-        score = _wheel_compatibility_score(fname, py_abi=py_abi, os_name=os_name, arch=arch)
-        if score is None:
-            continue
-        full_url = urllib.parse.urljoin(pkg_url, url_no_frag)
-        candidates.append((ver_t, score, {"filename": fname, "url": full_url, "sha256": sha256, "size": 0}))
+            parts = fname[:-4].split("-")
+            ver_t = _parse_ver_tuple(parts[1]) if len(parts) >= 5 else None
+            if ver_t is None or not _within_bounds(ver_t, version_bounds):
+                continue
+            score = _wheel_compatibility_score(fname, py_abi=py_abi, os_name=os_name, arch=arch)
+            if score is None:
+                continue
+            full_url = urllib.parse.urljoin(target_url, url_no_frag)
+            found.append((ver_t, score, {"filename": fname, "url": full_url, "sha256": sha256, "size": 0}))
+        return found
+
+    candidates: list[tuple[tuple[int, ...], tuple[int, int, int], dict[str, Any]]] = []
+    try:
+        candidates = _collect_from(pkg_url)
+    except Exception:
+        candidates = []
+
+    if not candidates and pkg_url != base:
+        # Support flat --find-links HTML indexes (e.g. AMD repo.radeon.com/rocm/manylinux/rocm-rel-7.0.2/)
+        candidates = _collect_from(base)
+
     if not candidates:
-        raise RuntimeError(f"No compatible wheel found for {pkg_name} ({py_abi}/{os_name}/{arch}) at {pkg_url}")
+        raise RuntimeError(f"No compatible wheel found for {pkg_name} ({py_abi}/{os_name}/{arch}) at {base}")
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return candidates[0][2]
 
@@ -194,15 +225,19 @@ def resolve_pypi_package_wheel(
     """Resolve the newest compatible wheel URL + SHA256 for `pkg_name` without pip."""
     getter = http_get or requests.get
     if index_url:
-        return _resolve_pep503_wheel(
-            pkg_name,
-            index_url,
-            py_abi=py_abi,
-            os_name=os_name,
-            arch=arch,
-            version_bounds=version_bounds,
-            http_get=getter,
-        )
+        try:
+            return _resolve_pep503_wheel(
+                pkg_name,
+                index_url,
+                py_abi=py_abi,
+                os_name=os_name,
+                arch=arch,
+                version_bounds=version_bounds,
+                http_get=getter,
+            )
+        except Exception:
+            if http_get is not None:
+                raise
 
     resp = getter(f"https://pypi.org/pypi/{pkg_name}/json", timeout=25)
     resp.raise_for_status()
@@ -212,12 +247,8 @@ def resolve_pypi_package_wheel(
     parsed_versions: list[tuple[tuple[int, ...], str]] = []
     for ver_str in releases.keys():
         vt = _parse_ver_tuple(ver_str)
-        if vt is None:
+        if vt is None or not _within_bounds(vt, version_bounds):
             continue
-        if version_bounds is not None:
-            min_v, max_v = version_bounds
-            if not (min_v <= vt < max_v):
-                continue
         parsed_versions.append((vt, ver_str))
     parsed_versions.sort(key=lambda item: item[0], reverse=True)
 

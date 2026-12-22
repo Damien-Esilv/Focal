@@ -84,7 +84,7 @@ install_isolated_python312() {
     "[Focal] Téléchargement de Python 3.12 isolé ($target_triple) dans $dest_dir ..." \
     "[Focal] Downloading standalone Python 3.12 ($target_triple) into $dest_dir ..." >&2
   api_json="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: Focal-Installer" "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest")"
-  dl_url="$(printf '%s' "$api_json" | grep -Eo "https://[^\"]+cpython-3\.12\.[0-9]+\+[0-9]+-${target_triple}-install_only\.tar\.gz" | head -n 1 || true)"
+  dl_url="$(printf '%s' "$api_json" | grep -Eo "https://[^\"]+cpython-3\.12\.[0-9]+(\+|%2B)[0-9]+-${target_triple}-install_only\.tar\.gz" | head -n 1 || true)"
   if [ -z "$dl_url" ]; then
     msg \
       "[Focal] ERREUR : Impossible de trouver l'archive Python 3.12 pour $target_triple." \

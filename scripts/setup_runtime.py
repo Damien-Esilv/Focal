@@ -20,6 +20,7 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 REQUIREMENTS_FILE = PROJECT_ROOT / "requirements.txt"
+CONSTRAINTS_FILE = PROJECT_ROOT / "constraints.txt"  # exact versions, shared by tests, installers and releases
 
 ALL_ORT_PACKAGES = (
     "onnxruntime",
@@ -90,11 +91,11 @@ def _has_nvidia_gpu() -> bool:
 
 
 def _has_linux_rocm() -> bool:
-    return (
-        Path("/dev/kfd").exists()
-        or Path("/opt/rocm").exists()
-        or shutil.which("rocminfo") is not None
-    )
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from core.hardware import has_linux_rocm_libraries
+
+    return has_linux_rocm_libraries()
 
 
 def _has_linux_intel_accel() -> bool:
@@ -282,6 +283,7 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
         candidates.append(
             {
                 "packages": ["onnxruntime-rocm>=1.19.0"],
+                "extra_pip_args": ["--find-links", "https://repo.radeon.com/rocm/manylinux/rocm-rel-7.0.2/"],
                 "optional_extra_packages": [],
                 "provider": "ROCMExecutionProvider",
                 "label": "AMD ROCm",
@@ -308,6 +310,8 @@ def plan_runtime_candidates(targets: dict[str, Any], *, cpu_only: bool = False) 
 
 
 def _pip(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    if args and args[0] == "install":
+        args = ["install", "--constraint", str(CONSTRAINTS_FILE), *args[1:]]
     uv_bin = shutil.which("uv")
     if uv_bin and args and args[0] in ("install", "uninstall"):
         cmd = [uv_bin, "pip", args[0], "--python", sys.executable, *args[1:]]
@@ -402,6 +406,8 @@ def probe_ort_provider(provider: str) -> bool:
         "graph = helper.make_graph([node], 'probe', [X], [Y])\n"
         "model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid('', 13)])\n"
         "so = ort.SessionOptions()\n"
+        "if target == 'OpenVINOExecutionProvider':\n"
+        "    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL\n"
         "if target == 'DmlExecutionProvider':\n"
         "    so.enable_mem_pattern = False\n"
         "    so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL\n"
@@ -426,11 +432,12 @@ def install_best_runtime(*, cpu_only: bool = False) -> str:
         provider = cand["provider"]
         pkgs = cand["packages"]
         extra_pkgs = cand.get("optional_extra_packages") or []
+        extra_pip_args = cand.get("extra_pip_args") or []
 
         print(f"[Focal] Configuring AI runtime: {label} ({', '.join(pkgs)})...")
         _uninstall_conflicting_ort()
         try:
-            _pip(["install", *pkgs])
+            _pip(["install", *extra_pip_args, *pkgs])
         except subprocess.CalledProcessError:
             print(f"[Focal] Package install failed for {label}, trying next option...")
             continue

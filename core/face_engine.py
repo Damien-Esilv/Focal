@@ -15,6 +15,7 @@ import numpy as np
 
 logger = logging.getLogger("focal")
 
+from core import gpu_guard
 from core.config import DEFAULT_MODEL_NAME
 from core.hardware import (
     build_benchmark_fingerprint,
@@ -85,6 +86,7 @@ class FaceEngine:
         self._lock = threading.Lock()
         self._loading = False
         self._error: str | None = None
+        self._fallback_triggered = False
         self._hardware = detect_hardware_profile()
         self._active_provider: str = self._hardware["primary_provider"]
         self._active_label: str = self._hardware["primary_label"]
@@ -98,6 +100,7 @@ class FaceEngine:
         with self._lock:
             self._app = None
             self._error = None
+            self._fallback_triggered = False
 
     @property
     def hardware(self) -> dict[str, Any]:
@@ -193,10 +196,10 @@ class FaceEngine:
             try:
                 from insightface.app import FaceAnalysis
 
-                if (
-                    os.environ.get("FOCAL_OFFLINE_TESTS") != "1"
-                    and getattr(FaceAnalysis, "__module__", "").startswith("insightface")
-                ):
+                real_models = os.environ.get("FOCAL_OFFLINE_TESTS") != "1" and getattr(
+                    FaceAnalysis, "__module__", ""
+                ).startswith("insightface")
+                if real_models:
                     from core.model_hub import HUMAN_MODEL_ID, is_model_installed, model_manager
 
                     if not is_model_installed(HUMAN_MODEL_ID):
@@ -206,7 +209,7 @@ class FaceEngine:
                 if "CPUExecutionProvider" not in candidates:
                     candidates.append("CPUExecutionProvider")
 
-                dummy = np.zeros((128, 128, 3), dtype=np.uint8)
+                dummy = np.zeros((self.det_size[1], self.det_size[0], 3), dtype=np.uint8)
                 last_exc: Exception | None = None
 
                 for idx, cand in enumerate(candidates):
@@ -219,26 +222,29 @@ class FaceEngine:
                     prov_opts = [get_provider_options(p, hw_profile=self._hardware) for p in cand_providers]
 
                     try:
-                        app = self._build_face_analysis(
-                            FaceAnalysis,
-                            self.model_name,
-                            cand_providers,
-                            prov_opts,
-                            sess_opts,
-                        )
-                        app.prepare(ctx_id=ctx_id, det_size=self.det_size)
-                        app.get(dummy)
-                        # Also warm up ArcFace recognition model (dummy black image has 0 faces,
-                        # so without this a broken GPU provider only fails on the first real photo)
-                        models_dict = getattr(app, "models", None)
-                        rec_m = models_dict.get("recognition") if isinstance(models_dict, dict) else None
-                        if rec_m is not None and hasattr(rec_m, "get_feat"):
-                            in_sz = getattr(rec_m, "input_size", (112, 112))
-                            h_in = int(in_sz[1]) if isinstance(in_sz, (tuple, list)) and len(in_sz) >= 2 else 112
-                            w_in = int(in_sz[0]) if isinstance(in_sz, (tuple, list)) and len(in_sz) >= 1 else 112
-                            rec_m.get_feat([np.zeros((h_in, w_in, 3), dtype=np.uint8)])
+                        with gpu_guard.first_use("faces", cand, self._hardware):
+                            app = self._build_face_analysis(
+                                FaceAnalysis,
+                                self.model_name,
+                                cand_providers,
+                                prov_opts,
+                                sess_opts,
+                            )
+                            app.prepare(ctx_id=ctx_id, det_size=self.det_size)
+                            app.get(dummy)
+                            # Also warm up ArcFace recognition model (dummy black image has 0 faces,
+                            # so without this a broken GPU provider only fails on the first real photo)
+                            models_dict = getattr(app, "models", None)
+                            rec_m = models_dict.get("recognition") if isinstance(models_dict, dict) else None
+                            if rec_m is not None and hasattr(rec_m, "get_feat"):
+                                in_sz = getattr(rec_m, "input_size", (112, 112))
+                                h_in = int(in_sz[1]) if isinstance(in_sz, (tuple, list)) and len(in_sz) >= 2 else 112
+                                w_in = int(in_sz[0]) if isinstance(in_sz, (tuple, list)) and len(in_sz) >= 1 else 112
+                                rec_m.get_feat([np.zeros((h_in, w_in, 3), dtype=np.uint8)])
+                            bound_provider = self._inspect_bound_provider(app) or cand
+                            if real_models:
+                                self._check_gpu_results(FaceAnalysis, app, bound_provider)
 
-                        bound_provider = self._inspect_bound_provider(app) or cand
                         # If ORT silently downgraded an accelerator to CPU and more accelerators remain, keep trying
                         if (
                             cand != "CPUExecutionProvider"
@@ -253,23 +259,12 @@ class FaceEngine:
                         if (
                             bound_provider == "DmlExecutionProvider"
                             and self._hardware.get("gpu_class") != "discrete_gpu"
-                            and os.environ.get("FOCAL_OFFLINE_TESTS") != "1"
-                            and getattr(FaceAnalysis, "__module__", "").startswith("insightface")
+                            and real_models
                         ):
                             fp = build_benchmark_fingerprint(self._hardware)
                             cached_winner = load_cached_dml_benchmark(fp)
                             if cached_winner == "CPUExecutionProvider":
-                                cpu_sess = build_session_options("CPUExecutionProvider", self._hardware)
-                                cpu_prov_opts = [get_provider_options("CPUExecutionProvider", hw_profile=self._hardware)]
-                                cpu_app = self._build_face_analysis(
-                                    FaceAnalysis,
-                                    self.model_name,
-                                    ["CPUExecutionProvider"],
-                                    cpu_prov_opts,
-                                    cpu_sess,
-                                )
-                                cpu_app.prepare(ctx_id=-1, det_size=self.det_size)
-                                app = cpu_app
+                                app = self._build_cpu_app(FaceAnalysis)
                                 bound_provider = "CPUExecutionProvider"
                                 logger.info("DirectML vs CPU cached decision: selected=CPUExecutionProvider")
                             elif cached_winner == "DmlExecutionProvider":
@@ -299,6 +294,7 @@ class FaceEngine:
                         last_exc = exc
                         if cand == "CPUExecutionProvider":
                             raise
+                        logger.warning("FaceEngine cannot use %s, trying the next provider: %s", cand, exc)
                         continue
 
                 if last_exc is not None:
@@ -309,6 +305,45 @@ class FaceEngine:
                 raise
             finally:
                 self._loading = False
+
+    def _build_cpu_app(self, face_analysis_cls: Any) -> Any:
+        app = self._build_face_analysis(
+            face_analysis_cls,
+            self.model_name,
+            ["CPUExecutionProvider"],
+            [get_provider_options("CPUExecutionProvider", hw_profile=self._hardware)],
+            build_session_options("CPUExecutionProvider", self._hardware),
+        )
+        app.prepare(ctx_id=-1, det_size=self.det_size)
+        return app
+
+    def _check_gpu_results(self, face_analysis_cls: Any, app: Any, provider: str) -> None:
+        """
+        Some drivers compute without any error but return wrong numbers: people would silently not be found.
+        Compare the GPU with the CPU once per computer and Focal version; raises GpuSkipped if they disagree.
+        """
+        if provider in ("CPUExecutionProvider", "CoreMLExecutionProvider"):
+            return
+        if gpu_guard.results_checked("faces", provider, self._hardware):
+            return
+        cpu_app = self._build_cpu_app(face_analysis_cls)
+        rng = np.random.default_rng(0)
+        for name, model in app.models.items():
+            shape = (1, 3, self.det_size[1], self.det_size[0]) if name == "detection" else (1, 3, 112, 112)
+            # smooth random image: large areas of colour, like a photo
+            small = rng.random((shape[2] // 16, shape[3] // 16, 3), dtype=np.float32)
+            image = cv2.resize(small, (shape[3], shape[2]), interpolation=cv2.INTER_CUBIC)
+            blob = (np.transpose(image, (2, 0, 1))[None] * 2.0 - 1.0).astype(np.float32)
+            outputs = []
+            for session in (model.session, cpu_app.models[name].session):
+                raw = session.run(None, {session.get_inputs()[0].name: blob})
+                outputs.append(np.concatenate([np.asarray(o, dtype=np.float32).ravel() for o in raw]))
+            gpu, cpu = outputs
+            similarity = float(gpu @ cpu / max(float(np.linalg.norm(gpu) * np.linalg.norm(cpu)), 1e-9))
+            if not similarity > 0.99:  # also catches NaN
+                raise gpu_guard.GpuSkipped(f"{provider} gives wrong results ({name}: similarity {similarity:.3f})")
+        gpu_guard.mark_results_checked("faces", provider, self._hardware)
+        logger.info("FaceEngine: %s gives the same results as the CPU", provider)
 
     def _pick_faster_cpu_over_dml(
         self,
@@ -338,16 +373,7 @@ class FaceEngine:
                     dml_rec.get_feat([c])
             t_dml = time.perf_counter() - t0
 
-            cpu_sess = build_session_options("CPUExecutionProvider", self._hardware)
-            cpu_prov_opts = [get_provider_options("CPUExecutionProvider", hw_profile=self._hardware)]
-            cpu_app = self._build_face_analysis(
-                face_analysis_cls,
-                self.model_name,
-                ["CPUExecutionProvider"],
-                cpu_prov_opts,
-                cpu_sess,
-            )
-            cpu_app.prepare(ctx_id=-1, det_size=self.det_size)
+            cpu_app = self._build_cpu_app(face_analysis_cls)
             cpu_det = getattr(cpu_app, "det_model", None)
             cpu_models = getattr(cpu_app, "models", None)
             cpu_rec = cpu_models.get("recognition") if isinstance(cpu_models, dict) else None
@@ -411,13 +437,19 @@ class FaceEngine:
             face_align.norm_crop(bgr, landmark=kpss[i], image_size=rec_model.input_size[0])
             for i in range(bboxes.shape[0])
         ]
-        sequential_only = self._active_provider in ("CoreMLExecutionProvider", "DmlExecutionProvider")
+        sequential_only = self._active_provider in (
+            "CoreMLExecutionProvider",
+            "DmlExecutionProvider",
+            "OpenVINOExecutionProvider",
+        )
         try:
             if sequential_only or len(crops) == 1:
                 feats = [np.asarray(rec_model.get_feat([c])[0], dtype=np.float32).flatten() for c in crops]
             else:
                 raw_feats = rec_model.get_feat(crops)
                 feats = [np.asarray(raw_feats[i], dtype=np.float32).flatten() for i in range(len(crops))]
+            if not all(np.isfinite(f).all() for f in feats):
+                raise ValueError("the face model returned invalid numbers")
         except Exception:
             return self._run_with_cpu_fallback(app, bgr)
 
@@ -429,14 +461,22 @@ class FaceEngine:
         return results
 
     def _run_with_cpu_fallback(self, app: Any, bgr: np.ndarray) -> list[Any]:
-        """Run app.get(bgr); if a GPU/NPU provider fails at runtime, hot-switch to CPU once."""
+        """Run app.get(bgr); if a GPU/NPU/OpenVINO provider fails at runtime, hot-switch to CPU once."""
+        if self._fallback_triggered and self._app is not None and app is not self._app:
+            return self._app.get(bgr)
         try:
             return app.get(bgr)
-        except Exception:
-            if self._active_provider == "CPUExecutionProvider":
+        except Exception as exc:
+            if self._active_provider == "CPUExecutionProvider" and (self._app is None or app is self._app):
                 raise
+            logger.warning(
+                "FaceEngine provider %s failed at runtime (%s); hot-switching to CPUExecutionProvider",
+                self._active_provider,
+                exc,
+            )
             with self._lock:
                 self._app = None
+                self._fallback_triggered = True
                 self._hardware = {**self._hardware, "providers": ["CPUExecutionProvider"]}
             cpu_app = self.ensure_loaded()
             return cpu_app.get(bgr)
@@ -444,10 +484,11 @@ class FaceEngine:
     def _extract_faces_from_bgr(self, app, bgr: np.ndarray | None) -> list[dict[str, Any]]:
         if bgr is None:
             return []
+        active_app = self._app if (self._fallback_triggered and self._app is not None) else app
         h, w = bgr.shape[:2]
         w_f = float(max(w, 1))
         h_f = float(max(h, 1))
-        faces = self._detect_and_embed(app, bgr)
+        faces = self._detect_and_embed(active_app, bgr)
         results: list[dict[str, Any]] = []
         for f in faces:
             emb = getattr(f, "normed_embedding", None)
@@ -614,6 +655,9 @@ class FaceEngine:
                     "face_bboxes": np.asarray(data["face_bboxes"], dtype=np.float32),
                     "face_scores": np.asarray(data["face_scores"], dtype=np.float32),
                 }
+                for key in ("file_signatures", "file_modes"):
+                    if key in data and data[key].shape[0] == len(indexed_files):
+                        out[key] = [str(v) for v in data[key].tolist()]
                 if "face_bboxes_norm" in data:
                     out["face_bboxes_norm"] = np.asarray(data["face_bboxes_norm"], dtype=np.float32)
                 if "face_sharpness" in data:
@@ -652,6 +696,9 @@ class FaceEngine:
             "face_bboxes": face_bboxes,
             "face_scores": face_scores,
         }
+        for key in ("file_signatures", "file_modes"):
+            if index_data.get(key):
+                payload[key] = np.array(list(index_data[key]), dtype=str)
         if "indexed_modes" in index_data and index_data["indexed_modes"] is not None:
             payload["indexed_modes"] = np.array(list(index_data["indexed_modes"]), dtype=str)
         if "pet_variant" in index_data and index_data["pet_variant"]:

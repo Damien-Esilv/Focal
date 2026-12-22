@@ -64,8 +64,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv pip install --system cython "numpy<2"
-          uv pip install --system -r requirements.txt
+          uv pip install --system --constraint constraints.txt -r requirements.txt
 
       - name: Run pytest suite (offline)
         env:

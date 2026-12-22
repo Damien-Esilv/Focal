@@ -42,6 +42,8 @@ def sanitize_folder_name(name: str, fallback: str = "Sans-nom") -> str:
     cleaned = re.sub(r"[\x00-\x1f\x7f/\\:*?\"<>|]+", " ", (name or "").strip())
     cleaned = re.sub(r"\.\.+", ".", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if re.fullmatch(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?", cleaned, re.IGNORECASE):
+        cleaned = f"_{cleaned}"  # reserved by Windows: the folder could not be created or deleted
     return cleaned or fallback
 
 

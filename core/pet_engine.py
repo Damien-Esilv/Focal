@@ -11,6 +11,7 @@ import numpy as np
 
 logger = logging.getLogger("focal")
 
+from core import gpu_guard
 from core.config import CACHE_DIR, DEFAULT_PET_REID_VARIANT
 from core.face_engine import (
     FaceEngine,
@@ -251,6 +252,49 @@ def decode_yolo_animal_detections(
     return out
 
 
+def convert_int8_conv_weights(model_path: Path) -> bytes:
+    """
+    Rewrite signed ConvInteger weights as unsigned ones (weight + 128, zero point + 128): same results exactly.
+    On CPU, ONNX Runtime before 1.24 refuses signed weights (Intel Macs: 1.23.2; ROCm pack: 1.22), and 1.24
+    (Windows, other packs) runs them 4 times slower: 608 ms instead of 155 on an Apple M-series Mac.
+    """
+    import onnx
+    from onnx import numpy_helper
+
+    model = onnx.load(str(model_path))
+    inits = {init.name: init for init in model.graph.initializer}
+    added: dict[str, str] = {}
+
+    def _unsigned(name: str) -> str:
+        if name not in added:
+            shifted = (numpy_helper.to_array(inits[name]).astype(np.int16) + 128).astype(np.uint8)
+            added[name] = f"{name}__uint8"
+            model.graph.initializer.append(numpy_helper.from_array(shifted, added[name]))
+        return added[name]
+
+    for node in model.graph.node:
+        if node.op_type != "ConvInteger" or node.input[1] not in inits:
+            continue
+        if inits[node.input[1]].data_type != onnx.TensorProto.INT8:
+            continue
+        node.input[1] = _unsigned(node.input[1])
+        if len(node.input) > 3 and node.input[3]:
+            node.input[3] = _unsigned(node.input[3])
+        else:
+            if "focal_zero_point_128" not in added:
+                added["focal_zero_point_128"] = "focal_zero_point_128"
+                model.graph.initializer.append(numpy_helper.from_array(np.array(128, dtype=np.uint8), "focal_zero_point_128"))
+            while len(node.input) < 3:
+                node.input.append("")
+            del node.input[3:]
+            node.input.append("focal_zero_point_128")
+    used = {name for node in model.graph.node for name in node.input}
+    kept = [init for init in model.graph.initializer if init.name in used]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(kept)
+    return model.SerializeToString()
+
+
 class PetEngine:
     """Lazy-loaded MegaDetector v6 INT8 + open-noodle Pet Re-ID with cross-platform hardware acceleration."""
 
@@ -265,6 +309,7 @@ class PetEngine:
         self._hardware = detect_hardware_profile()
         self._active_provider: str = self._hardware["primary_provider"]
         self._active_label: str = self._hardware["primary_label"]
+        self._detector_provider = "CPUExecutionProvider"
 
     @property
     def variant(self) -> str:
@@ -285,6 +330,11 @@ class PetEngine:
     @property
     def active_provider(self) -> str:
         return self._active_provider
+
+    @property
+    def detector_provider(self) -> str:
+        """The detector usually stays on the CPU, even when the rest runs on the GPU."""
+        return self._detector_provider
 
     def unload(self) -> None:
         with self._lock:
@@ -314,6 +364,19 @@ class PetEngine:
         if "CPUExecutionProvider" not in candidates:
             candidates.append("CPUExecutionProvider")
 
+        # MegaDetector v6 INT8 uses 145 ConvInteger + 126 DynamicQuantizeLinear ops that only exist on the CPU:
+        # any accelerator splits the model into 100+ pieces and copies data back and forth. Measured on an
+        # Apple M-series Mac: 139 ms on the CPU, 240 ms with CoreML. FP32 Pet Re-ID uses the full GPU.
+        if cache_tag == PET_DETECTOR_ID:
+            candidates = ["CPUExecutionProvider"]
+
+        model: str | bytes = str(model_path)
+        if cache_tag == PET_DETECTOR_ID:
+            try:
+                model = convert_int8_conv_weights(model_path)
+            except Exception as exc:
+                logger.warning("PetEngine: the detector keeps its original weights: %s", exc)
+
         # Honor cached DirectML-vs-CPU benchmark decision on non-discrete GPUs (matches FaceEngine)
         if (
             "DmlExecutionProvider" in candidates
@@ -340,14 +403,16 @@ class PetEngine:
                 prov_opts.append(opt)
 
             try:
-                sess = ort.InferenceSession(
-                    str(model_path),
-                    sess_options=so,
-                    providers=cand_provs,
-                    provider_options=prov_opts,
-                )
-                inp_name = sess.get_inputs()[0].name
-                sess.run(None, {inp_name: np.zeros(dummy_shape, dtype=np.float32)})
+                with gpu_guard.first_use(cache_tag, cand, self._hardware):
+                    sess = ort.InferenceSession(
+                        model,
+                        sess_options=so,
+                        providers=cand_provs,
+                        provider_options=prov_opts,
+                    )
+                    inp_name = sess.get_inputs()[0].name
+                    sess.run(None, {inp_name: np.zeros(dummy_shape, dtype=np.float32)})
+                    self._check_gpu_results(sess, model_path, cache_tag, cand, dummy_shape)
                 bound = sess.get_providers()
                 bound_primary = str(bound[0]) if bound else cand
                 if cand != "CPUExecutionProvider" and bound_primary == "CPUExecutionProvider" and idx < len(candidates) - 1:
@@ -357,9 +422,28 @@ class PetEngine:
                 last_exc = exc
                 if cand == "CPUExecutionProvider":
                     raise
+                logger.warning("PetEngine cannot use %s, trying the next provider: %s", cand, exc)
         if last_exc is not None:
             raise last_exc
         raise RuntimeError(f"Unable to load ONNX model: {model_path}")
+
+    def _check_gpu_results(self, sess: Any, model_path: Path, tag: str, provider: str, shape: tuple[int, ...]) -> None:
+        """Once per computer: a faulty driver can return wrong numbers without any error (see FaceEngine)."""
+        if provider in ("CPUExecutionProvider", "CoreMLExecutionProvider") or gpu_guard.results_checked(tag, provider, self._hardware):
+            return
+        import onnxruntime as ort
+
+        # smooth random image: large areas of colour, like a photo
+        small = np.random.default_rng(0).random((shape[2] // 16, shape[3] // 16, 3), dtype=np.float32)
+        image = np.transpose(cv2.resize(small, (shape[3], shape[2]), interpolation=cv2.INTER_CUBIC), (2, 0, 1))[None]
+        inputs = {sess.get_inputs()[0].name: ((image - _IMAGENET_MEAN) / _IMAGENET_STD).astype(np.float32)}
+        cpu = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        got = np.asarray(sess.run(None, inputs)[0], dtype=np.float64).ravel()
+        want = np.asarray(cpu.run(None, inputs)[0], dtype=np.float64).ravel()
+        similarity = float(got @ want / max(float(np.linalg.norm(got) * np.linalg.norm(want)), 1e-12))
+        if not similarity > 0.99:  # also true for NaN
+            raise gpu_guard.GpuSkipped(f"{provider} returns wrong results (similarity with the CPU: {similarity:.3f})")
+        gpu_guard.mark_results_checked(tag, provider, self._hardware)
 
     def ensure_loaded(self, variant: str | None = None) -> tuple[Any, Any]:
         if variant is not None:
@@ -384,8 +468,9 @@ class PetEngine:
                 if self._det_sess is None:
                     det_sess, det_prov = self._create_session(det_path, PET_DETECTOR_ID, (1, 3, 640, 640))
                     self._det_sess = det_sess
+                    self._detector_provider = det_prov
                 else:
-                    det_prov = self._active_provider
+                    det_prov = self._detector_provider
 
                 if self._reid_sess is None or self._loaded_variant != self._variant:
                     reid_sess, reid_prov = self._create_session(reid_path, reid_id, (1, 3, 224, 224))
@@ -415,6 +500,24 @@ class PetEngine:
         """Detect animals in `bgr`, compute 512-d Pet Re-ID embeddings + 24-d HSV collar signatures."""
         if bgr is None or bgr.size == 0:
             return []
+        try:
+            return self._extract_pets_from_bgr_once(bgr)
+        except Exception as exc:
+            if self._active_provider == "CPUExecutionProvider":
+                raise
+            logger.warning(
+                "PetEngine provider %s failed at runtime (%s); hot-switching to CPUExecutionProvider",
+                self._active_provider,
+                exc,
+            )
+            with self._lock:
+                self._det_sess = None
+                self._reid_sess = None
+                self._loaded_variant = None
+                self._hardware = {**self._hardware, "providers": ["CPUExecutionProvider"]}
+            return self._extract_pets_from_bgr_once(bgr)
+
+    def _extract_pets_from_bgr_once(self, bgr: np.ndarray) -> list[dict[str, Any]]:
         det_sess, reid_sess = self.ensure_loaded()
 
         img_h, img_w = bgr.shape[:2]
@@ -441,8 +544,15 @@ class PetEngine:
             collar_hists.append(chist)
             collar_strengths.append(cstr)
 
-        reid_inp_name = reid_sess.get_inputs()[0].name
-        if self._active_provider in ("CoreMLExecutionProvider", "DmlExecutionProvider") or len(reid_tensors) == 1:
+        reid_inp = reid_sess.get_inputs()[0]
+        reid_inp_name = reid_inp.name
+        reid_shape = getattr(reid_inp, "shape", None) or ()
+        fixed_batch_one = bool(len(reid_shape) >= 1 and isinstance(reid_shape[0], int) and reid_shape[0] == 1)
+        if (
+            fixed_batch_one
+            or self._active_provider in ("CoreMLExecutionProvider", "DmlExecutionProvider", "OpenVINOExecutionProvider")
+            or len(reid_tensors) == 1
+        ):
             embs_list = [
                 np.asarray(reid_sess.run(None, {reid_inp_name: t})[0][0], dtype=np.float32)
                 for t in reid_tensors
@@ -450,8 +560,17 @@ class PetEngine:
             embs = np.stack(embs_list, axis=0)
         else:
             batch = np.concatenate(reid_tensors, axis=0)
-            embs = np.asarray(reid_sess.run(None, {reid_inp_name: batch})[0], dtype=np.float32)
+            try:
+                embs = np.asarray(reid_sess.run(None, {reid_inp_name: batch})[0], dtype=np.float32)
+            except Exception:
+                embs_list = [
+                    np.asarray(reid_sess.run(None, {reid_inp_name: t})[0][0], dtype=np.float32)
+                    for t in reid_tensors
+                ]
+                embs = np.stack(embs_list, axis=0)
 
+        if not np.isfinite(embs).all():
+            raise ValueError("the pet model returned invalid numbers")
         norms = np.linalg.norm(embs, axis=1, keepdims=True)
         norms = np.where(norms > 1e-8, norms, 1.0)
         embs = (embs / norms).astype(np.float32)
