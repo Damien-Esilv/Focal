@@ -1119,6 +1119,8 @@
     $("progress-box").classList.toggle("is-downloading", isDownloading);
     $("progress-box").classList.toggle("is-scanning", isScanning);
     updateProgressEta(snap, isActive);
+    // Only while faces are searched, and only if a more detailed search exists
+    $("progress-detail-note").classList.toggle("hidden", !isActive || !snap.face_detail || snap.face_detail === "max");
 
     const curIdx = PHASE_ORDER.indexOf(snap.phase);
     document.querySelectorAll(".phase-chip").forEach((chip) => {
@@ -1141,6 +1143,7 @@
     document.querySelectorAll(".phase-chip").forEach((chip) => chip.classList.remove("active", "done"));
     $("progress-box").classList.remove("hidden", "is-scanning");
     $("progress-box").classList.add("is-downloading");
+    $("progress-detail-note").classList.add("hidden");
     $("results-not-run").classList.add("hidden");
   }
 

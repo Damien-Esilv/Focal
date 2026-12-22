@@ -7,12 +7,18 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Focal"
-APP_VERSION = "1.5.5"
+APP_VERSION = "1.5.6"
 GITHUB_REPO = "Damien-Esilv/Focal"
 DEFAULT_PORT = 8765
 DEFAULT_THRESHOLD = 0.42
 DEFAULT_PET_THRESHOLD = 0.50
 DEFAULT_MODEL_NAME = "buffalo_l"
+
+# Faces are searched on a copy of the photo reduced to 640 px, then recognised on the full photo.
+# Small faces vanish at 640 px, and close-ups are missed on larger copies: the more detailed
+# settings therefore add a second search. From least to most detailed; 0 = no second search.
+FACE_SEARCH_SIZES = {"standard": 0, "high": 1280, "max": 1920}
+DEFAULT_FACE_SEARCH_DETAIL = "standard"
 DEFAULT_PET_REID_VARIANT = "base"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".avif"}

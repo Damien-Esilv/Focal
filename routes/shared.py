@@ -149,6 +149,7 @@ class FolderActionPayload(BaseModel):
 class AppSettingsPayload(BaseModel):
     auto_clear_cache_on_exit: bool | None = None
     pet_reid_variant: str | None = None
+    face_search_detail: str | None = None
     runtime_scan_completed: bool | None = None
     runtime_prompt_dismissed: bool | None = None
 

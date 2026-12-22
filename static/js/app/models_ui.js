@@ -454,12 +454,30 @@
         const hwEl = $("settings-hardware-section");
         if (hwEl) hwEl.scrollIntoView({ behavior: "smooth", block: "start" });
       });
+    } else if (opts && opts.scrollTo === "face-detail") {
+      requestAnimationFrame(() => {
+        $("settings-face-detail-section").scrollIntoView({ behavior: "smooth", block: "center" });
+        $("setting-face-detail").focus({ preventScroll: true });
+      });
     }
   }
 
   function closeSettingsModal() {
     $("settings-modal").classList.add("hidden");
     syncScrollLock();
+  }
+
+  async function setFaceDetailSetting(detail) {
+    try {
+      await api("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ face_search_detail: detail }),
+      });
+      showToast(t("toast_face_detail_saved"));
+    } catch (err) {
+      showToast(err.message, true);
+    }
   }
 
   async function setAutoClearCacheSetting(enabled) {
@@ -490,6 +508,8 @@
     });
     $("setting-auto-clear-cache").addEventListener("change", () => setAutoClearCacheSetting($("setting-auto-clear-cache").checked));
     $("modal-auto-clear-cache").addEventListener("change", () => setAutoClearCacheSetting($("modal-auto-clear-cache").checked));
+    $("setting-face-detail").addEventListener("change", () => setFaceDetailSetting($("setting-face-detail").value));
+    $("btn-progress-detail").addEventListener("click", () => openSettingsModal({ scrollTo: "face-detail" }));
     $("btn-cancel-model-dl").addEventListener("click", async () => {
       if (state.activeRuntimeDlTask && state.activeRuntimeDlTask.status === "running" && state.activeRuntimeDlTask.task_id) {
         await api(`/api/runtimes/download/${state.activeRuntimeDlTask.task_id}/cancel`, { method: "POST" }).catch(() => {});

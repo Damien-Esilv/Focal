@@ -14,8 +14,10 @@ from typing import Any
 from core.config import (
     CACHE_DIR,
     DATA_DIR,
+    DEFAULT_FACE_SEARCH_DETAIL,
     DEFAULT_OUTPUT_DIR,
     DEFAULT_THRESHOLD,
+    FACE_SEARCH_SIZES,
     PEOPLE_DIR,
     STATE_FILE,
 )
@@ -28,6 +30,7 @@ def _default_settings() -> dict[str, Any]:
     return {
         "auto_clear_cache_on_exit": True,
         "pet_reid_variant": "base",
+        "face_search_detail": DEFAULT_FACE_SEARCH_DETAIL,
         "runtime_scan_completed": False,
         "runtime_prompt_dismissed": False,
     }
@@ -606,6 +609,11 @@ def clear_all_caches(*, spare_kept: bool = False) -> int:
     return removed
 
 
+def _face_search_detail(settings: dict[str, Any]) -> str:
+    detail = settings.get("face_search_detail")
+    return detail if detail in FACE_SEARCH_SIZES else DEFAULT_FACE_SEARCH_DETAIL
+
+
 def get_app_settings() -> dict[str, Any]:
     state = load_state()
     raw = state.get("settings") or {}
@@ -613,6 +621,7 @@ def get_app_settings() -> dict[str, Any]:
     return {
         "auto_clear_cache_on_exit": bool(raw.get("auto_clear_cache_on_exit", True)),
         "pet_reid_variant": variant if variant in ("base", "small") else "base",
+        "face_search_detail": _face_search_detail(raw),
         "runtime_scan_completed": bool(raw.get("runtime_scan_completed", False)),
         "runtime_prompt_dismissed": bool(raw.get("runtime_prompt_dismissed", False)),
     }
@@ -626,6 +635,8 @@ def update_app_settings(payload: dict[str, Any]) -> dict[str, Any]:
             settings["auto_clear_cache_on_exit"] = bool(payload["auto_clear_cache_on_exit"])
         if "pet_reid_variant" in payload and payload["pet_reid_variant"] in ("base", "small"):
             settings["pet_reid_variant"] = payload["pet_reid_variant"]
+        if payload.get("face_search_detail") in FACE_SEARCH_SIZES:
+            settings["face_search_detail"] = payload["face_search_detail"]
         if "runtime_scan_completed" in payload and payload["runtime_scan_completed"] is not None:
             settings["runtime_scan_completed"] = bool(payload["runtime_scan_completed"])
         if "runtime_prompt_dismissed" in payload and payload["runtime_prompt_dismissed"] is not None:
@@ -635,6 +646,7 @@ def update_app_settings(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "auto_clear_cache_on_exit": bool(settings.get("auto_clear_cache_on_exit", True)),
             "pet_reid_variant": variant if variant in ("base", "small") else "base",
+            "face_search_detail": _face_search_detail(settings),
             "runtime_scan_completed": bool(settings.get("runtime_scan_completed", False)),
             "runtime_prompt_dismissed": bool(settings.get("runtime_prompt_dismissed", False)),
         }
