@@ -4,7 +4,7 @@
   const { $, state, showToast, activeEvent, updateAllSliders, syncScrollLock, updateModelStatus } = FA;
   const { t } = window.I18N;
   const { request: api } = window.FFApi;
-  const { createPersonCard } = window.FFComponents;
+  const { arrangePeople, createPersonCard, refreshCheckPanel, toggleCheckPanel } = window.FFComponents;
 
   function humanProfiles() {
     return state.people.filter((p) => (p.kind || "person") === "person");
@@ -301,43 +301,306 @@
     }
   }
 
+  function allGroups() {
+    return [...new Set(state.people.flatMap((p) => p.groups || []))].sort((a, b) => a.localeCompare(b));
+  }
+
+  /** Ids selected in the open event (everyone, as long as no event exists). */
+  function selectedPersonIds() {
+    const ev = activeEvent();
+    return new Set(ev && Array.isArray(ev.selected_person_ids) ? ev.selected_person_ids : state.people.map((p) => p.id));
+  }
+
+  /** People currently shown by the search and the filters, in display order. */
+  function shownPeople() {
+    return arrangePeople(state.people, {
+      selectedIds: selectedPersonIds(),
+      query: state.peopleQuery,
+      filters: state.peopleFilters,
+    });
+  }
+
+  async function saveSelection(update) {
+    const ev = await FA.ensureActiveEvent();
+    ev.selected_person_ids = [...update(selectedPersonIds())];
+    await FA.saveActiveEvent(true);
+    renderPeople();
+  }
+
+  async function updatePerson(pid, patch) {
+    try {
+      await api(`/api/people/${pid}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      await refreshPeopleOnly();
+      return true;
+    } catch (err) {
+      // fetch throws a TypeError when the server does not answer
+      showToast(err instanceof TypeError ? t("toast_not_saved_no_server") : err.message, true);
+      return false;
+    }
+  }
+
+  function clearPeopleFilters() {
+    state.peopleQuery = "";
+    state.peopleFilters = [];
+    $("people-search").value = "";
+  }
+
+  /** Panel content to choose groups; save receives the new list. */
+  function groupChoices(selected, save) {
+    const names = [...new Set([...allGroups(), ...selected])];
+    return {
+      rows: names.map((g) => ({ id: g, label: g, checked: selected.includes(g) })),
+      onToggle: (g, on) => save(on ? [...selected, g] : selected.filter((x) => x !== g)),
+      onCreate: (typed) => {
+        const name = names.find((g) => g.toLowerCase() === typed.toLowerCase()) || typed;
+        if (!selected.includes(name)) save([...selected, name]);
+      },
+    };
+  }
+
+  /** The pencil of a card: name and groups together, saved when the panel closes (Escape cancels). */
+  function editPerson(person, button) {
+    let name = person.name;
+    let groups = person.groups;
+    const save = async () => {
+      const patch = {};
+      const newName = name.trim();
+      if (newName && newName !== person.name) patch.name = newName;
+      if (groups.join("\n") !== person.groups.join("\n")) patch.groups = groups;
+      if (!Object.keys(patch).length) return true;
+      if (!(await updatePerson(person.id, patch))) return false;
+      showToast(patch.name ? t("toast_person_renamed", { name: newName }) : t("toast_person_saved", { name: person.name }));
+      return true;
+    };
+    let saved = false;
+    let saving = false;
+    toggleCheckPanel(button, {
+      t,
+      title: t("btn_edit_person"),
+      field: { label: t("label_edit_name"), value: name, onInput: (v) => { name = v; } },
+      getContent: () => {
+        const choices = groupChoices(groups, (next) => {
+          groups = next;
+          refreshCheckPanel();
+        });
+        return {
+          ...choices,
+          rows: [{ heading: t("filter_groups") }, ...choices.rows],
+          footer: {
+            label: t("btn_save"),
+            primary: true,
+            onClick: async (close) => {
+              if (saving) return;
+              saving = true;
+              saved = await save(); // on failure the panel stays open with what was typed
+              saving = false;
+              if (saved) close();
+            },
+          },
+        };
+      },
+      onClose: (cancelled) => {
+        if (!cancelled && !saved && !saving) save();
+      },
+    });
+  }
+
+  function renderNewPersonGroups() {
+    $("new-person-groups-label").textContent = state.newPersonGroups.join(", ") || t("ph_pick_groups");
+    $("btn-new-person-groups").classList.toggle("is-empty", !state.newPersonGroups.length);
+  }
+
+  function filterChoices() {
+    const count = (test) => state.people.filter(test).length;
+    const groups = allGroups();
+    const row = (id, label, n) => ({ id, label, count: n, checked: state.peopleFilters.includes(id) });
+    const rows = [row("favorite", t("filter_favorites"), count((p) => p.favorite))];
+    if (groups.length) {
+      rows.push({ heading: t("filter_groups") });
+      for (const g of groups) {
+        rows.push({
+          ...row(`group:${g}`, g, count((p) => p.groups.includes(g))),
+          onMenu: (x, y, opener) => openGroupMenu(g, x, y, opener),
+        });
+      }
+      rows.push(row("ungrouped", t("filter_ungrouped"), count((p) => !p.groups.length)));
+    }
+    return {
+      rows,
+      onToggle: (id, on) => {
+        state.peopleFilters = on ? [...state.peopleFilters, id] : state.peopleFilters.filter((f) => f !== id);
+        renderPeople();
+      },
+      footer: {
+        label: t("btn_clear_filters"),
+        disabled: !state.peopleFilters.length,
+        onClick: () => {
+          state.peopleFilters = [];
+          renderPeople();
+        },
+      },
+    };
+  }
+
+  function renderPeopleToolbar(shown, selectedIds) {
+    // The button names the active filters: they stay readable once the panel is closed
+    const names = { favorite: t("filter_favorites"), ungrouped: t("filter_ungrouped") };
+    const active = state.peopleFilters.map((f) => names[f] || f.slice("group:".length));
+    $("people-filter-label").textContent = active.join(", ") || t("btn_people_filter");
+    $("btn-people-filter").classList.toggle("is-active", active.length > 0);
+
+    const narrowed = shown.length < state.people.length;
+    const known = state.people.filter((p) => selectedIds.has(p.id));
+    const hidden = known.filter((p) => !shown.includes(p)).length;
+    $("btn-select-only-people").classList.toggle("hidden", !narrowed || !shown.length);
+    $("btn-select-all-people").disabled = !shown.length;
+    $("btn-deselect-all-people").disabled = !shown.length;
+    $("people-count").textContent = [
+      narrowed ? t("people_shown", { shown: shown.length, total: state.people.length }) : "",
+      t(narrowed ? "people_selected" : "people_selected_of", { n: known.length, total: state.people.length }),
+      hidden ? t("people_selected_hidden", { n: hidden }) : "",
+    ].filter(Boolean).join(" · ");
+  }
+
+  let closeGroupMenu = () => {};
+
+  function openGroupMenu(name, x, y, opener) {
+    closeGroupMenu();
+    const menu = document.createElement("div");
+    menu.className = "event-dropdown group-menu";
+    menu.setAttribute("role", "menu");
+    const events = new AbortController();
+    closeGroupMenu = () => {
+      events.abort();
+      menu.remove();
+      closeGroupMenu = () => {};
+    };
+    for (const [label, action, danger] of [
+      [t("btn_rename_group"), renameGroup, false],
+      [t("btn_delete_group"), deleteGroup, true],
+    ]) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "event-dropdown-item" + (danger ? " is-danger" : "");
+      item.setAttribute("role", "menuitem");
+      item.textContent = label;
+      item.addEventListener("click", () => {
+        closeGroupMenu();
+        action(name);
+      });
+      menu.appendChild(item);
+    }
+    document.body.appendChild(menu);
+    menu.style.left = `${Math.max(8, Math.min(x, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(y, innerHeight - menu.offsetHeight - 8))}px`;
+    menu.firstChild.focus({ preventScroll: true });
+
+    const { signal } = events;
+    document.addEventListener("pointerdown", (e) => { if (!menu.contains(e.target)) closeGroupMenu(); }, { signal });
+    window.addEventListener("scroll", () => closeGroupMenu(), { signal, capture: true });
+    window.addEventListener("resize", () => closeGroupMenu(), { signal });
+    menu.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" || e.key === "Tab") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeGroupMenu();
+        opener.focus({ preventScroll: true });
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        (document.activeElement === menu.firstChild ? menu.lastChild : menu.firstChild).focus();
+      }
+    });
+  }
+
+  async function renameGroup(name) {
+    const next = ((await FA.promptDialog(t("prompt_rename_group"), name)) || "").trim();
+    if (!next || next === name || !(await changeGroup("rename", { name, new_name: next }))) return;
+    const saved = allGroups().find((g) => g.toLowerCase() === next.toLowerCase()) || next;
+    // The filter follows the new name; a merge must not leave it twice
+    state.peopleFilters = [...new Set(state.peopleFilters.map((f) => (f === `group:${name}` ? `group:${saved}` : f)))];
+    renderPeople();
+    showToast(t("toast_group_renamed", { name: saved }));
+  }
+
+  async function deleteGroup(name) {
+    if (!(await FA.confirmDialog(t("confirm_delete_group", { name }), { okLabel: t("btn_delete_group") }))) return;
+    if (!(await changeGroup("delete", { name }))) return;
+    renderPeople();
+    showToast(t("toast_group_deleted", { name }));
+  }
+
+  async function changeGroup(action, body) {
+    try {
+      state.people = (await api(`/api/people-groups/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })).people;
+      return true;
+    } catch (err) {
+      showToast(err.message, true);
+      return false;
+    }
+  }
+
+  /** Slide the cards that changed place, so that a card moving to the top is not lost from sight. */
+  function animateMoves(grid, before) {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    for (const card of grid.children) {
+      const old = before.get(card.dataset.personId);
+      if (!old) continue;
+      const now = card.getBoundingClientRect();
+      const dx = old.left - now.left;
+      const dy = old.top - now.top;
+      if (dx || dy) {
+        card.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], {
+          duration: 320,
+          easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+        });
+      }
+    }
+  }
+
   function renderPeople() {
     const grid = $("people-grid");
     const empty = $("people-empty");
-    const ev = activeEvent();
-    const selectedIds = new Set(
-      ev && Array.isArray(ev.selected_person_ids)
-        ? ev.selected_person_ids
-        : state.people.map((p) => p.id)
-    );
+    const selectedIds = selectedPersonIds();
+    const groups = allGroups();
+    // A group that nobody has any more cannot stay filtered
+    state.peopleFilters = state.peopleFilters.filter((f) => !f.startsWith("group:") || groups.includes(f.slice("group:".length)));
 
     FA.updateRunSummary();
     renderNewPetOwners();
+    renderNewPersonGroups();
 
-    if (!state.people.length) {
-      grid.innerHTML = "";
-      empty.classList.remove("hidden");
-      return;
-    }
-    empty.classList.add("hidden");
+    $("people-toolbar").classList.toggle("hidden", !state.people.length);
+    empty.classList.toggle("hidden", state.people.length > 0);
+    const shown = shownPeople();
+    renderPeopleToolbar(shown, selectedIds);
+    $("people-no-match").classList.toggle("hidden", !state.people.length || shown.length > 0);
+
+    const before = new Map([...grid.children].map((c) => [c.dataset.personId, c.getBoundingClientRect()]));
     grid.innerHTML = "";
 
     const allHumans = humanProfiles();
-    for (const person of state.people) {
+    for (const person of shown) {
       grid.appendChild(
         createPersonCard(person, {
           isSelected: selectedIds.has(person.id),
           allHumans,
           t,
-          onToggle: async (pid, checked) => {
-            const evCur = await FA.ensureActiveEvent();
-            const set = new Set(evCur.selected_person_ids || []);
-            if (checked) set.add(pid);
-            else set.delete(pid);
-            evCur.selected_person_ids = Array.from(set);
-            await FA.saveActiveEvent(true);
-            renderPeople();
-          },
+          onToggle: (pid, checked) =>
+            saveSelection((ids) => {
+              if (checked) ids.add(pid);
+              else ids.delete(pid);
+              return ids;
+            }),
+          onFavorite: (p) => updatePerson(p.id, { favorite: !p.favorite }),
+          onEdit: editPerson,
           onAddPhotos: (pid, files) => uploadPersonPhotos(pid, files),
           onDeletePhoto: async (pid, fname) => {
             await api(`/api/people/${pid}/photos/${encodeURIComponent(fname)}`, { method: "DELETE" });
@@ -368,21 +631,13 @@
           },
           onInspectPhoto: (prs, fname) => openFacePicker(prs, fname),
           onUpdatePetSettings: async (pid, patch) => {
-            try {
-              await api(`/api/people/${pid}`, {
-                method: "PUT",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(patch),
-              });
-              await refreshPeopleOnly();
-              showToast(t("toast_pet_updated"));
-            } catch (err) {
-              showToast(err.message, true);
-            }
+            if (await updatePerson(pid, patch)) showToast(t("toast_pet_updated"));
           },
         })
       );
     }
+    animateMoves(grid, before);
+    refreshCheckPanel();
     if (FA.renderPetSensitivityState) FA.renderPetSensitivityState();
   }
 
@@ -1145,6 +1400,8 @@
             kind: state.newPersonKind,
             owner_person_ids: state.newPersonKind === "pet" ? state.newPetOwnerIds : [],
             use_collar_cue: state.newPersonKind === "pet" ? Boolean($("new-pet-collar-cue").checked) : true,
+            groups: state.newPersonGroups,
+            event_id: state.activeEventId,
           }),
         });
         const filesToUpload = state.pendingFiles.slice();
@@ -1153,6 +1410,8 @@
         state.pendingFiles = [];
         state.newPetOwnerIds = [];
         state.newPetOwnersTouched = false;
+        state.newPersonGroups = [];
+        clearPeopleFilters(); // the new card must be visible
         setNewPersonKind("person");
         updateDropLabel();
         let uploadResult = null;
@@ -1171,20 +1430,40 @@
       }
     });
 
-    $("btn-select-all-people").addEventListener("click", async () => {
-      const ev = await FA.ensureActiveEvent();
-      ev.selected_person_ids = state.people.map((p) => p.id);
-      await FA.saveActiveEvent(true);
-      renderPeople();
+    // These act on the people shown: with a filter, on that group only
+    const shownIds = () => shownPeople().map((p) => p.id);
+    $("btn-select-all-people").addEventListener("click", () => saveSelection((ids) => new Set([...ids, ...shownIds()])));
+    $("btn-deselect-all-people").addEventListener("click", () => {
+      const shown = new Set(shownIds());
+      return saveSelection((ids) => [...ids].filter((id) => !shown.has(id)));
     });
-    $("btn-deselect-all-people").addEventListener("click", async () => {
-      const ev = activeEvent();
-      if (!ev) return;
-      ev.selected_person_ids = [];
-      await FA.saveActiveEvent(true);
-      renderPeople();
-    });
+    $("btn-select-only-people").addEventListener("click", () => saveSelection(() => shownIds()));
 
+    $("people-search").addEventListener("input", (e) => {
+      state.peopleQuery = e.target.value;
+      renderPeople();
+    });
+    $("btn-people-filter").addEventListener("click", (e) => {
+      // Fewer cards would shorten the page and move the panel away from the pointer
+      const grid = $("people-grid");
+      grid.style.minHeight = `${grid.offsetHeight}px`;
+      toggleCheckPanel(e.currentTarget, { t, getContent: filterChoices, onClose: () => { grid.style.minHeight = ""; } });
+    });
+    $("btn-new-person-groups").addEventListener("click", (e) =>
+      toggleCheckPanel(e.currentTarget, {
+        t,
+        getContent: () =>
+          groupChoices(state.newPersonGroups, (next) => {
+            state.newPersonGroups = next;
+            renderNewPersonGroups();
+            refreshCheckPanel();
+          }),
+      })
+    );
+    $("btn-clear-people-filters").addEventListener("click", () => {
+      clearPeopleFilters();
+      renderPeople();
+    });
     $("lightbox-zoom-face").addEventListener("click", () => {
       state.zoomLightboxFace = !state.zoomLightboxFace;
       state.lightboxPanX = 0;

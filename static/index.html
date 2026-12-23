@@ -280,10 +280,6 @@
             <h2 class="section-h2 section-h2-navy" data-i18n="people_h2">Who are we looking for?</h2>
             <p class="section-lead" id="people-section-desc"></p>
           </div>
-          <div class="section-header-actions">
-            <button id="btn-select-all-people" class="btn-outline-navy" type="button" data-i18n="btn_select_all">Select all</button>
-            <button id="btn-deselect-all-people" class="btn-outline-navy" type="button" data-i18n="btn_deselect_all">Deselect all</button>
-          </div>
         </div>
 
         <!-- Add Person Composer -->
@@ -333,6 +329,13 @@
                 <label for="new-person-name" data-i18n="label_person_name">Name (creates a folder with this name)</label>
                 <input id="new-person-name" type="text" class="input-light" data-i18n-placeholder="ph_person_name" placeholder="e.g. Alex, Sam, Camille…" />
               </div>
+              <div class="field">
+                <span id="new-person-groups-title" class="label-light-sm" data-i18n="label_person_groups">Groups (optional)</span>
+                <button id="btn-new-person-groups" class="input-light group-select" type="button" data-panel="new-person" aria-haspopup="dialog" aria-expanded="false" aria-labelledby="new-person-groups-title new-person-groups-label">
+                  <span id="new-person-groups-label"></span>
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7" /></svg>
+                </button>
+              </div>
               <div id="new-pet-options" class="pet-options-box hidden">
                 <div id="new-pet-model-banner" class="pet-model-gate-banner hidden">
                   <p id="new-pet-model-banner-text" class="pet-model-gate-text"></p>
@@ -363,7 +366,31 @@
           </div>
         </div>
 
+        <div id="people-toolbar" class="people-toolbar hidden">
+          <div class="people-toolbar-row">
+            <div class="people-search">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.8-3.8" /></svg>
+              <input id="people-search" type="search" class="input-light" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_people_search" placeholder="Search by name…" aria-labelledby="people-search-label" />
+              <span id="people-search-label" class="hidden" data-i18n="label_people_search">Search people by name</span>
+            </div>
+            <button id="btn-people-filter" class="btn-outline-navy" type="button" data-panel="filter" aria-haspopup="dialog" aria-expanded="false">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4" /></svg>
+              <span id="people-filter-label" class="people-filter-label" data-i18n="btn_people_filter">Filter</span>
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7" /></svg>
+            </button>
+            <div class="people-toolbar-actions">
+              <button id="btn-select-only-people" class="btn-outline-navy hidden" type="button" data-i18n="btn_select_only">Only these</button>
+              <button id="btn-select-all-people" class="btn-outline-navy" type="button" data-i18n="btn_select_all">Select all</button>
+              <button id="btn-deselect-all-people" class="btn-outline-navy" type="button" data-i18n="btn_deselect_all">Deselect all</button>
+            </div>
+          </div>
+          <p id="people-count" class="people-count" aria-live="polite"></p>
+        </div>
         <div id="people-grid" class="people-grid"></div>
+        <div id="people-no-match" class="empty-editorial hidden">
+          <p class="serif-title" data-i18n="people_no_match">Nobody matches this search</p>
+          <button id="btn-clear-people-filters" class="btn-outline-navy" type="button" data-i18n="btn_clear_people_filters">Show everyone</button>
+        </div>
         <div id="people-empty" class="empty-editorial hidden">
           <p class="serif-title" data-i18n="people_empty_title">No people saved yet</p>
           <p class="body-muted" data-i18n="people_empty_desc">Add yourself (or your friends) above. 1 reference photo is enough, though at least 3 to 5 varied photos are recommended for best accuracy.</p>

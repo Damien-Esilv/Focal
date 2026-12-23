@@ -1650,6 +1650,8 @@ def export_matches(
             "shared": bool(shared_names),
         }
 
+    used_dirs = {event_folder / sanitize_folder_name(n, fallback="Personne") for n in person_names.values()}
+
     for pid, person_name in person_names.items():
         rows = filtered_raw.get(pid, [])
         person_dir = event_folder / sanitize_folder_name(person_name, fallback="Personne")
@@ -1691,6 +1693,20 @@ def export_matches(
                 unique_meta.setdefault(fname, u_meta)
                 exported_matches.append(match_entry)
                 exported_filenames.append(fname)
+
+        # Renamed since the last search: remove our copies from the old folder, only once they are in the new one
+        old_folder = str(prev_people.get(pid, {}).get("folder_path") or "")
+        old_dir = Path(old_folder) if old_folder else person_dir
+        # samefile: "alex" and "Alex" are the same folder on macOS and Windows
+        if (
+            old_dir.parent == event_folder
+            and old_dir.is_dir()
+            and not any(d.exists() and old_dir.samefile(d) for d in used_dirs)
+        ):
+            for fname in set(prev_exported) & set(exported_filenames):
+                (old_dir / fname).unlink(missing_ok=True)
+            if not any(old_dir.iterdir()):
+                old_dir.rmdir()
 
         if person_dir.exists() and not any(person_dir.iterdir()):
             person_dir.rmdir()

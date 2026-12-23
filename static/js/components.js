@@ -114,9 +114,209 @@
     return li;
   }
 
+  const plainText = (s) => String(s || "").normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim();
+
+  /**
+   * People to show, in order: selected in this event, then favourites, then by name.
+   * filters: "favorite", "ungrouped" or "group:<name>"; a person matching any of them is shown.
+   */
+  function arrangePeople(people, { selectedIds, query = "", filters = [] }) {
+    const wanted = plainText(query);
+    const matches = (p) => {
+      const groups = p.groups || [];
+      if (!plainText(p.name).includes(wanted)) return false;
+      if (!filters.length) return true;
+      return filters.some((f) =>
+        f === "favorite" ? p.favorite : f === "ungrouped" ? !groups.length : groups.includes(f.slice("group:".length))
+      );
+    };
+    const rank = (p) => (selectedIds.has(p.id) ? 0 : 2) + (p.favorite ? 0 : 1);
+    return people
+      .filter(matches)
+      .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));
+  }
+
+  let openPanel = null;
+
+  /**
+   * Small panel of checkboxes under a button: filters, groups of a new person, edition of a person.
+   * The button carries data-panel=key; a second click closes the panel.
+   * field: { label, value, onInput } adds a text field on top; Enter there presses the footer button.
+   * onClose(cancelled): cancelled is true after Escape.
+   * getContent() returns { rows, empty, onToggle, onCreate, footer }, read again by refreshCheckPanel():
+   *   rows: { id, label, count, checked, onMenu } or { heading }
+   *   onCreate(name): adds a field to create an entry; footer: { label, primary, disabled, onClick(close) }
+   */
+  function toggleCheckPanel(anchor, { t, title, field, getContent, onClose }) {
+    const key = anchor.dataset.panel;
+    const wasOpen = openPanel && openPanel.key === key;
+    if (openPanel) openPanel.close();
+    if (wasOpen) return;
+
+    const panel = document.createElement("div");
+    panel.className = "check-panel";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", title || anchor.textContent.trim());
+    const list = document.createElement("div");
+    list.className = "check-list";
+    let text = null;
+    if (field) {
+      const label = document.createElement("label");
+      label.className = "check-field";
+      label.textContent = field.label;
+      text = document.createElement("input");
+      text.type = "text";
+      text.value = field.value;
+      text.addEventListener("input", () => field.onInput(text.value));
+      text.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        foot.click();
+      });
+      label.appendChild(text);
+      panel.appendChild(label);
+    }
+    panel.appendChild(list);
+    const events = new AbortController();
+    const { signal } = events;
+    const button = () => document.querySelector(`[data-panel="${key}"]`);
+
+    let input = null;
+    const create = () => {
+      const name = input ? input.value.trim() : "";
+      if (!name) return;
+      input.value = "";
+      getContent().onCreate(name);
+    };
+    if (getContent().onCreate) {
+      input = document.createElement("input");
+      input.type = "text";
+      input.maxLength = 40;
+      input.className = "check-new";
+      input.placeholder = t("ph_new_group");
+      input.setAttribute("aria-label", t("ph_new_group"));
+      input.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        create();
+      });
+      panel.appendChild(input);
+    }
+    const foot = document.createElement("button");
+    foot.type = "button";
+    foot.className = "check-foot";
+    foot.addEventListener("click", () => {
+      create();
+      getContent().footer.onClick(close);
+    });
+    if (getContent().footer) panel.appendChild(foot);
+
+    const refresh = () => {
+      const { rows, empty, onToggle, footer } = getContent();
+      const focused = list.contains(document.activeElement) ? document.activeElement.value : null;
+      const scrolled = list.scrollTop;
+      list.innerHTML = "";
+      for (const row of rows) {
+        if (row.heading) {
+          const h = document.createElement("p");
+          h.className = "check-heading";
+          h.textContent = row.heading;
+          list.appendChild(h);
+          continue;
+        }
+        const line = document.createElement("div");
+        line.className = "check-row";
+        const label = document.createElement("label");
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.value = row.id;
+        box.checked = row.checked;
+        box.addEventListener("change", () => onToggle(row.id, box.checked));
+        const name = document.createElement("span");
+        name.className = "check-name";
+        name.textContent = row.label;
+        label.append(box, name);
+        if (row.count !== undefined) {
+          const n = document.createElement("span");
+          n.className = "check-count";
+          n.textContent = row.count;
+          label.appendChild(n);
+        }
+        line.appendChild(label);
+        if (row.onMenu) {
+          const more = document.createElement("button");
+          more.type = "button";
+          more.className = "check-more";
+          more.textContent = "⋯";
+          more.title = t("btn_group_options", { name: row.label });
+          more.setAttribute("aria-label", more.title);
+          more.setAttribute("aria-haspopup", "menu");
+          more.addEventListener("click", () => {
+            const r = more.getBoundingClientRect();
+            row.onMenu(r.left, r.bottom + 4, more);
+          });
+          line.appendChild(more);
+          line.addEventListener("contextmenu", (e) => {
+            e.preventDefault();
+            const r = line.getBoundingClientRect();
+            // The keyboard's menu key gives no position
+            row.onMenu(e.clientX || r.left, e.clientY || r.bottom, box);
+          });
+        }
+        list.appendChild(line);
+      }
+      if (!rows.length && empty) list.textContent = empty;
+      list.classList.toggle("hidden", !rows.length && !empty);
+      list.scrollTop = scrolled;
+      if (focused !== null) [...list.querySelectorAll("input")].find((b) => b.value === focused)?.focus({ preventScroll: true });
+      if (footer) {
+        foot.textContent = footer.label;
+        foot.classList.toggle("is-primary", Boolean(footer.primary));
+        foot.disabled = footer.disabled;
+      }
+    };
+
+    const close = (cancelled = false) => {
+      if (!panel.isConnected) return;
+      openPanel = null;
+      events.abort();
+      panel.remove();
+      button()?.setAttribute("aria-expanded", "false");
+      if (!cancelled) create(); // a name typed without pressing Enter is not lost
+      if (onClose) onClose(cancelled);
+    };
+    openPanel = { key, refresh, close };
+    refresh();
+    document.body.appendChild(panel);
+    anchor.setAttribute("aria-expanded", "true");
+
+    const r = anchor.getBoundingClientRect();
+    const above = r.bottom + panel.offsetHeight + 14 > innerHeight && r.top > panel.offsetHeight + 90;
+    panel.style.left = `${Math.max(12, Math.min(r.left, document.documentElement.clientWidth - panel.offsetWidth - 12)) + scrollX}px`;
+    panel.style.top = `${(above ? r.top - panel.offsetHeight - 6 : r.bottom + 6) + scrollY}px`;
+    (text || list.querySelector("input") || input)?.focus({ preventScroll: true });
+    if (text) text.select();
+
+    document.addEventListener("pointerdown", (e) => {
+      if (!panel.contains(e.target) && !e.target.closest(`[data-panel="${key}"], .group-menu, #app-dialog-modal`)) close();
+    }, { signal });
+    window.addEventListener("resize", () => close(), { signal });
+    panel.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      close(true);
+      button()?.focus({ preventScroll: true });
+    });
+  }
+
+  function refreshCheckPanel() {
+    if (openPanel) openPanel.refresh();
+  }
+
   function createPersonCard(
     person,
-    { isSelected, allHumans = [], t, onToggle, onAddPhotos, onDeletePhoto, onDeletePerson, onInspectPhoto, onUpdatePetSettings }
+    { isSelected, allHumans = [], t, onToggle, onFavorite, onEdit, onAddPhotos, onDeletePhoto, onDeletePerson, onInspectPhoto, onUpdatePetSettings }
   ) {
     const photos = person.photos || [];
     const validCount = photos.filter((p) => p.valid).length;
@@ -124,6 +324,7 @@
     const isPet = person.kind === "pet";
     const card = document.createElement("div");
     card.className = "person-card" + (isSelected ? " selected" : "");
+    card.dataset.personId = person.id;
 
     const thumbsHtml = photos
       .map((ph) => {
@@ -175,6 +376,9 @@
     const confirmPill = confirmCount > 0
       ? `<span class="micro-tag micro-tag-warn">${escapeHtml(t("confirm_needed_tag", { n: confirmCount }))}</span>`
       : "";
+    const groupsHtml = confirmPill + (person.groups || [])
+      .map((g) => `<span class="person-group-tag">${escapeHtml(g)}</span>`)
+      .join("");
     const kindPill = isPet
       ? `<span class="person-kind-pill">${escapeHtml(t("badge_kind_pet"))}</span>`
       : "";
@@ -210,14 +414,20 @@
       <div class="person-card-top">
         <label class="person-select-label">
           <input type="checkbox" class="person-toggle" ${isSelected ? "checked" : ""} />
-          <span>${escapeHtml(person.name)}</span>
+          <span class="person-name" title="${escapeHtml(person.name)}">${escapeHtml(person.name)}</span>
           ${kindPill}
         </label>
+        <button type="button" class="person-icon-btn edit-person-btn" data-panel="person-${escapeHtml(person.id)}" aria-haspopup="dialog" aria-expanded="false" title="${escapeHtml(t("btn_edit_person"))}" aria-label="${escapeHtml(t("btn_edit_person"))}">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="m4 20 1-4.5L16.5 4 20 7.5 8.5 19 4 20Z" /></svg>
+        </button>
         <div class="person-tags-row">
-          ${confirmPill}
           <span class="micro-tag">${escapeHtml(t("valid_count", { valid: validCount, total: photos.length }))}</span>
+          <button type="button" class="person-icon-btn favorite-btn${person.favorite ? " is-on" : ""}" aria-pressed="${Boolean(person.favorite)}" title="${escapeHtml(t(person.favorite ? "btn_unfavorite" : "btn_favorite"))}" aria-label="${escapeHtml(t("btn_favorite"))}">
+            <svg viewBox="0 0 24 24" width="19" height="19" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m12 3.5 2.65 5.37 5.93.86-4.290 4.180 1.01 5.9L12 17.020l-5.3 2.79 1.01-5.9-4.290-4.180 5.93-.86L12 3.5Z" /></svg>
+          </button>
         </div>
       </div>
+      ${groupsHtml ? `<div class="person-groups">${groupsHtml}</div>` : ""}
       <div class="ref-thumbs">${thumbsHtml || `<span class="body-muted">${escapeHtml(t("no_photos_yet"))}</span>`}</div>
       ${petMetaHtml}
       <div class="person-card-foot">
@@ -230,6 +440,8 @@
     `;
 
     card.querySelector(".person-toggle").addEventListener("change", (e) => onToggle(person.id, e.target.checked));
+    card.querySelector(".favorite-btn").addEventListener("click", () => onFavorite(person));
+    card.querySelector(".edit-person-btn").addEventListener("click", (e) => onEdit(person, e.currentTarget));
     card.querySelector(".add-more-photos").addEventListener("change", (e) => {
       if (e.target.files && e.target.files.length) onAddPhotos(person.id, e.target.files);
     });
@@ -422,6 +634,9 @@
   window.FFComponents = {
     escapeHtml,
     createEventListItem,
+    arrangePeople,
+    toggleCheckPanel,
+    refreshCheckPanel,
     createPersonCard,
     createResultPhotoCard,
     createGeoOption,

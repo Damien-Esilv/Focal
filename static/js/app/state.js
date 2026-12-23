@@ -36,6 +36,9 @@
     lightboxInfoOpen: false,
     serverOnline: true,
     newPersonKind: "person",
+    newPersonGroups: [],
+    peopleQuery: "",
+    peopleFilters: [], // "favorite", "ungrouped" or "group:<name>"
     newPetOwnerIds: [],
     newPetOwnersTouched: false,
     modelsStatus: null,

@@ -35,6 +35,7 @@ from core.storage import (
     get_person_dir,
     get_person_ref_cache_path,
     list_people,
+    rename_people_group,
     remove_person_photo_record,
     restore_person,
     save_person_photos,
@@ -44,6 +45,7 @@ from core.storage import (
 from routes.shared import (
     EnsureSelectionModelsPayload,
     FaceSelectPayload,
+    PeopleGroupPayload,
     PersonPayload,
     PersonUpdatePayload,
     render_face_crop,
@@ -237,7 +239,27 @@ def api_create_person(payload: PersonPayload) -> dict[str, Any]:
         kind=payload.kind,
         owner_person_ids=payload.owner_person_ids,
         use_collar_cue=payload.use_collar_cue,
+        groups=payload.groups,
+        event_id=payload.event_id,
     )
+
+
+@router.post("/api/people-groups/rename")
+def api_rename_people_group(payload: PeopleGroupPayload) -> dict[str, Any]:
+    """Rename a group everywhere. An existing name merges both groups."""
+    if not payload.new_name.strip():
+        raise HTTPException(status_code=400, detail="Le nom est requis.")
+    if not rename_people_group(payload.name, payload.new_name):
+        raise HTTPException(status_code=404, detail="Groupe introuvable.")
+    return {"people": list_people()}
+
+
+@router.post("/api/people-groups/delete")
+def api_delete_people_group(payload: PeopleGroupPayload) -> dict[str, Any]:
+    """Remove a group from everyone. The people themselves are kept."""
+    if not rename_people_group(payload.name, None):
+        raise HTTPException(status_code=404, detail="Groupe introuvable.")
+    return {"people": list_people()}
 
 
 @router.put("/api/people/{person_id}")
@@ -248,6 +270,8 @@ def api_update_person(person_id: str, payload: PersonUpdatePayload) -> dict[str,
         kind=payload.kind,
         owner_person_ids=payload.owner_person_ids,
         use_collar_cue=payload.use_collar_cue,
+        favorite=payload.favorite,
+        groups=payload.groups,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="Personne introuvable.")

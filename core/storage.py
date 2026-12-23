@@ -844,12 +844,49 @@ def delete_event(event_id: str) -> bool:
 
 # --- People CRUD ---
 
+def _clean_groups(groups: Any, known: list[str] | None = None) -> list[str]:
+    """Trimmed names without duplicates. Case is ignored: a known group keeps its spelling."""
+    spelling = {name.casefold(): name for name in reversed(known or [])}
+    clean: dict[str, str] = {}
+    for raw in groups if isinstance(groups, list) else []:
+        name = " ".join(str(raw or "").split())[:40].strip()
+        if name:
+            clean.setdefault(name.casefold(), spelling.get(name.casefold(), name))
+    return list(clean.values())
+
+
+def _known_groups(state: dict[str, Any]) -> list[str]:
+    return [g for p in state["people"] for g in _clean_groups(p.get("groups"))]
+
+
+def rename_people_group(name: str, new_name: str | None) -> bool:
+    """Rename a group for everyone, or remove it when new_name is None. False if nobody has it."""
+    with _state_lock:
+        state = load_state()
+        key = " ".join(name.split()).casefold()
+        others = [g for g in _known_groups(state) if g.casefold() != key]
+        replacement = _clean_groups([new_name], others)
+        found = False
+        for p in state["people"]:
+            groups = _clean_groups(p.get("groups"))
+            if any(g.casefold() == key for g in groups):
+                found = True
+                p["groups"] = _clean_groups(
+                    [n for g in groups for n in (replacement if g.casefold() == key else [g])]
+                )
+        if found:
+            save_state(state)
+        return found
+
+
 def _normalize_person(raw: dict[str, Any]) -> dict[str, Any]:
     p = dict(raw)
     p["kind"] = p.get("kind") if p.get("kind") in ("person", "pet") else "person"
     owners = p.get("owner_person_ids")
     p["owner_person_ids"] = [str(oid) for oid in owners if oid and str(oid) != p.get("id")] if isinstance(owners, list) else []
     p["use_collar_cue"] = bool(p.get("use_collar_cue", True))
+    p["favorite"] = bool(p.get("favorite", False))
+    p["groups"] = _clean_groups(p.get("groups"))
     return p
 
 
@@ -872,7 +909,10 @@ def create_person(
     kind: str = "person",
     owner_person_ids: list[str] | None = None,
     use_collar_cue: bool = True,
+    groups: list[str] | None = None,
+    event_id: str | None = None,
 ) -> dict[str, Any]:
+    """Add a person. They are selected in event_id only: other events keep their own selection."""
     clean_kind = kind if kind in ("person", "pet") else "person"
     with _state_lock:
         state = load_state()
@@ -888,15 +928,15 @@ def create_person(
             "kind": clean_kind,
             "owner_person_ids": clean_owners,
             "use_collar_cue": bool(use_collar_cue),
+            "favorite": False,
+            "groups": _clean_groups(groups, _known_groups(state)),
             "photos": [],
             "created_at": now_iso(),
         }
         state["people"].append(person)
-        # Automatically select newly added person/pet in all existing events
         for ev in state["events"]:
-            sel = ev.setdefault("selected_person_ids", [])
-            if person["id"] not in sel:
-                sel.append(person["id"])
+            if ev.get("id") == event_id:
+                ev.setdefault("selected_person_ids", []).append(person["id"])
         save_state(state)
         get_person_dir(person["id"])
         return _normalize_person(person)
@@ -909,6 +949,8 @@ def update_person(
     kind: str | None = None,
     owner_person_ids: list[str] | None = None,
     use_collar_cue: bool | None = None,
+    favorite: bool | None = None,
+    groups: list[str] | None = None,
 ) -> dict[str, Any] | None:
     with _state_lock:
         state = load_state()
@@ -926,6 +968,10 @@ def update_person(
                     ]
                 if use_collar_cue is not None:
                     p["use_collar_cue"] = bool(use_collar_cue)
+                if favorite is not None:
+                    p["favorite"] = bool(favorite)
+                if groups is not None:
+                    p["groups"] = _clean_groups(groups, _known_groups(state))
                 state["people"][idx] = p
                 save_state(state)
                 return _normalize_person(p)

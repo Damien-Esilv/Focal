@@ -119,6 +119,8 @@ class PersonPayload(BaseModel):
     kind: str = "person"
     owner_person_ids: list[str] | None = None
     use_collar_cue: bool = True
+    groups: list[str] | None = None
+    event_id: str | None = None
 
 
 class PersonUpdatePayload(BaseModel):
@@ -126,6 +128,13 @@ class PersonUpdatePayload(BaseModel):
     kind: str | None = None
     owner_person_ids: list[str] | None = None
     use_collar_cue: bool | None = None
+    favorite: bool | None = None
+    groups: list[str] | None = None
+
+
+class PeopleGroupPayload(BaseModel):
+    name: str
+    new_name: str = ""
 
 
 class ModelDownloadPayload(BaseModel):
