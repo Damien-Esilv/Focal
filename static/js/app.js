@@ -157,6 +157,9 @@
         FA.stepLightbox(-1);
       } else if (e.key === "ArrowRight") {
         FA.stepLightbox(1);
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        FA.stepLightboxFace(e.key === "ArrowDown" ? 1 : -1);
       } else if ((e.key === "f" || e.key === "F") && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         FA.closeLightbox();
@@ -167,11 +170,7 @@
       } else if (e.key === "b" || e.key === "B") {
         if (!$("lightbox-toggle-box").classList.contains("hidden")) $("lightbox-toggle-box").click();
       } else if (e.key === "0" || e.key === "r" || e.key === "R") {
-        state.lightboxPanX = 0;
-        state.lightboxPanY = 0;
-        if (state.zoomLightboxFace && !$("lightbox-zoom-face").classList.contains("hidden")) {
-          $("lightbox-zoom-face").click();
-        }
+        FA.setLightboxZoom(false);
       } else if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
         if (!$("lightbox-remove").classList.contains("hidden")) {

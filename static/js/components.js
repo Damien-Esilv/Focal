@@ -154,7 +154,7 @@
     if (wasOpen) return;
 
     const panel = document.createElement("div");
-    panel.className = "check-panel";
+    panel.className = "check-panel" + (anchor.closest(".lightbox") ? " is-over-lightbox" : "");
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-label", title || anchor.textContent.trim());
     const list = document.createElement("div");
@@ -302,6 +302,10 @@
     }, { signal });
     window.addEventListener("resize", () => close(), { signal });
     panel.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.type === "checkbox" && foot.classList.contains("is-primary")) {
+        e.preventDefault();
+        foot.click();
+      }
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
@@ -486,7 +490,7 @@
     return card;
   }
 
-  function createResultPhotoCard(match, index, { eventId, t, onOpenLightbox, onRemove, onOpenBurst }) {
+  function createResultPhotoCard(match, index, { eventId, t, onOpenLightbox, onRemove, onRestore, onOpenBurst, showPerson }) {
     const card = document.createElement("article");
     card.className = "photo-card";
     card.style.setProperty("--stagger-i", String(Math.min(index, 20)));
@@ -518,8 +522,13 @@
           ? `<span class="card-tag-shared">${escapeHtml(t("badge_shared", { names: match.shared_with.join(", ") }))}</span>`
           : "";
 
-    const removeBtnHtml = onRemove
-      ? `<button type="button" class="remove-match-btn">${escapeHtml(t("btn_remove_match"))}</button>`
+    const sortAction = onRemove || onRestore;
+    const removeBtnHtml = sortAction
+      ? `<button type="button" class="remove-match-btn" data-panel="remove-${index}">${escapeHtml(t(onRemove ? "btn_remove_match" : "btn_restore_match"))}</button>`
+      : "";
+    const reviewLabel = onRestore ? t("badge_removed") : match.is_new ? t("badge_new") : "";
+    const reviewTag = reviewLabel
+      ? `<span class="card-tag${onRestore ? "" : " card-tag-new"}">${escapeHtml(showPerson && match.person_name ? `${reviewLabel} · ${match.person_name}` : reviewLabel)}</span>`
       : "";
 
     let reasonTag = "";
@@ -545,6 +554,7 @@
         <img src="${previewUrl}" alt="${escapeHtml(match.filename)}" loading="${imgLoading}" decoding="async" fetchpriority="${imgPriority}" />
       </button>
       <div class="photo-top-tags">
+        ${reviewTag}
         <span class="card-tag">${(match.score * 100).toFixed(0)} %</span>
         ${burstBtnHtml}
         ${reasonTag}
@@ -585,10 +595,10 @@
       });
     }
     const remBtn = card.querySelector(".remove-match-btn");
-    if (remBtn && onRemove) {
+    if (remBtn && sortAction) {
       remBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        onRemove(match.filename);
+        sortAction(remBtn);
       });
     }
     return card;

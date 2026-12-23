@@ -98,6 +98,10 @@ class RematchPayload(BaseModel):
     force_reindex: bool = False
 
 
+class SeenPayload(BaseModel):
+    person_id: str = "all"
+
+
 class AddToDbPayload(BaseModel):
     person_id: str = "all"
     filenames: list[str] | None = None

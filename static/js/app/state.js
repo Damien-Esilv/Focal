@@ -11,6 +11,8 @@
     activeStep: 1,
     activeResultsPersonId: null,
     resultsSort: "score_desc",
+    resultsView: "all", // "all" | "new" | "removed"
+    resultsViewEventId: null,
     resultsCooccurIds: [],
     defaultOutputDir: "~/Downloads/Focal",
     results: null,
@@ -28,8 +30,8 @@
     lightboxPersonName: "",
     showLightboxFaceBox: true,
     zoomLightboxFace: false,
-    lightboxPanX: 0,
-    lightboxPanY: 0,
+    lightboxView: null, // { scale, x, y } once zoomed or moved by hand; null = whole photo or face zoom
+    lightboxFaceIdx: 0, // which face of a group photo is zoomed
     lightboxMode: "results",
     facePicker: null,
     activeClusterLightbox: null,

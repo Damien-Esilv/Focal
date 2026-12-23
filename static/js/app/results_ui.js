@@ -4,7 +4,7 @@
   const { ALL_RESULTS_ID, $, state, showToast, activeEvent, updateAllSliders, goToStep, updateModelStatus } = FA;
   const { t, getLocale } = window.I18N;
   const { request: api } = window.FFApi;
-  const { createResultPhotoCard } = window.FFComponents;
+  const { createResultPhotoCard, refreshCheckPanel, toggleCheckPanel } = window.FFComponents;
 
   const PHASE_ORDER = ["scrape", "download", "index", "match", "export", "done"];
 
@@ -283,6 +283,7 @@
           agg.score = m.score;
           if (m.bbox_norm) agg.bbox_norm = m.bbox_norm;
         }
+        if (m.is_new) agg.is_new = true;
         if (!agg.exif_datetime && m.exif_datetime) {
           agg.exif_datetime = m.exif_datetime;
           agg.date_status = m.date_status;
@@ -346,6 +347,63 @@
     return out;
   }
 
+  // The "new" and "removed" views list one card per photo AND person: that is what gets sorted.
+  function rowsForView(res, entry, view) {
+    const removed = ((res.review || {}).removed || {})[entry.person_id] || [];
+    const list = view === "removed" ? removed : (entry.matches || []).filter((m) => view !== "new" || m.is_new);
+    return list.map((m) => ({ ...m, person_id: entry.person_id, person_name: entry.person_name, view }));
+  }
+
+  function renderResultsViewPicker(counts) {
+    const wrap = $("results-view-wrap");
+    wrap.innerHTML = "";
+    const views = ["all", "new", "removed"].filter((v) => v === "all" || counts[v] > 0);
+    wrap.classList.toggle("hidden", views.length < 2);
+    const addButton = (label, className, onClick) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = className;
+      btn.textContent = label;
+      btn.addEventListener("click", onClick);
+      wrap.appendChild(btn);
+      return btn;
+    };
+    for (const view of views) {
+      const active = view === state.resultsView;
+      const btn = addButton(
+        t(`results_view_${view}`, { count: counts[view] }),
+        "cooccur-pill" + (active ? " active" : "") + (view === "new" ? " is-new" : ""),
+        () => showResultsView(view)
+      );
+      btn.setAttribute("aria-pressed", String(active));
+    }
+    if (state.resultsView === "new") {
+      const mark = addButton(t("btn_mark_seen"), "results-mark-seen", async () => {
+        mark.disabled = true;
+        try {
+          const out = await api(`/api/events/${state.results.event_id}/results/seen`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              person_id: state.activeResultsPersonId === ALL_RESULTS_ID ? "all" : state.activeResultsPersonId,
+            }),
+          });
+          state.results = out.results;
+          renderResults();
+        } catch (err) {
+          mark.disabled = false;
+          showToast(err.message, true);
+        }
+      });
+    }
+  }
+
+  function showResultsView(view, personId = null) {
+    state.resultsView = view;
+    if (personId) state.activeResultsPersonId = personId;
+    renderResults();
+  }
+
   function renderResults() {
     const section = $("results-section");
     const notRun = $("results-not-run");
@@ -378,12 +436,19 @@
       state.activeResultsPersonId = peopleEntries.length > 1 ? ALL_RESULTS_ID : (peopleEntries[0] ? peopleEntries[0].person_id : ALL_RESULTS_ID);
     }
 
+    const viewRows = (view) => peopleEntries.flatMap((entry) => rowsForView(res, entry, view));
+    const viewCounts = { all: allAggregated.length, new: viewRows("new").length, removed: viewRows("removed").length };
+    if (state.resultsViewEventId !== res.event_id || !viewCounts[state.resultsView]) state.resultsView = "all";
+    state.resultsViewEventId = res.event_id;
+    const view = state.resultsView;
+    renderResultsViewPicker(viewCounts);
+
     const tabsEl = $("results-person-tabs");
     tabsEl.innerHTML = "";
     const allTab = document.createElement("button");
     allTab.type = "button";
     allTab.className = "filter-tab" + (state.activeResultsPersonId === ALL_RESULTS_ID ? " active" : "");
-    allTab.textContent = t("results_tab_all", { count: allAggregated.length });
+    allTab.textContent = t("results_tab_all", { count: viewCounts[view] });
     allTab.addEventListener("click", () => {
       state.activeResultsPersonId = ALL_RESULTS_ID;
       renderResults();
@@ -394,7 +459,7 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "filter-tab" + (entry.person_id === state.activeResultsPersonId ? " active" : "");
-      btn.textContent = `${entry.person_name} (${(entry.matches || []).length})`;
+      btn.textContent = `${entry.person_name} (${rowsForView(res, entry, view).length})`;
       btn.addEventListener("click", () => {
         state.activeResultsPersonId = entry.person_id;
         renderResults();
@@ -410,11 +475,11 @@
     const empty = $("results-empty");
     const meta = $("results-meta");
 
-    const rawList = isAllMode
+    const rawList = isAllMode && view === "all"
       ? allAggregated
-      : ((activeEntry && activeEntry.matches) || []).map((m) => {
-          const ids = [activeEntry.person_id];
-          const names = [activeEntry.person_name];
+      : (isAllMode ? viewRows(view) : rowsForView(res, activeEntry, view)).map((m) => {
+          const ids = [m.person_id];
+          const names = [m.person_name];
           for (const sw of m.shared_with || []) {
             names.push(sw);
             const cid = nameToId.get(sw);
@@ -480,6 +545,8 @@
     if (!matches.length) {
       grid.innerHTML = "";
       empty.classList.remove("hidden");
+      $("results-empty-title").textContent = t(view === "all" ? "results_empty_title" : `results_empty_${view}`);
+      $("results-empty-desc").classList.toggle("hidden", view !== "all");
       return;
     }
     empty.classList.add("hidden");
@@ -503,15 +570,10 @@
             !isAllMode && activeEntry && activeEntry.burst_groups
               ? (burstId) => openBurstModal(evId, activeEntry.person_id, burstId)
               : null,
-          onRemove: isAllMode
-            ? null
-            : async (fname) => {
-                try {
-                  await removeMatchedPhoto(evId, activeEntry.person_id, activeEntry.person_name, fname);
-                } catch (err) {
-                  showToast(err.message, true);
-                }
-              },
+          onRemove: view === "removed" ? null : (btn) => askRemoval(btn, evId, m),
+          onRestore:
+            view === "removed" ? () => restoreMatchedPhoto(evId, [{ id: m.person_id, name: m.person_name }], m.filename) : null,
+          showPerson: isAllMode,
         })
       );
     });
@@ -932,15 +994,111 @@
     };
   }
 
-  async function removeMatchedPhoto(eventId, personId, personName, filename) {
-    const out = await api(`/api/events/${eventId}/matches/${personId}/${encodeURIComponent(filename)}`, {
-      method: "DELETE",
+  // Take a photo out of one or several people's folders, with a single "Undo" for all of them
+  async function removeMatchedPhoto(eventId, people, filename, { onRemoved, onUndone } = {}) {
+    const url = (p) => `/api/events/${eventId}/matches/${p.id}/${encodeURIComponent(filename)}`;
+    const showLatest = (results) => {
+      if (!results || !state.results || state.results.event_id !== eventId) return;
+      state.results = results;
+      lastRenderedClustersKey = "";
+      renderResults();
+    };
+    const names = people.map((p) => p.name).join(", ");
+    const removed = [];
+    let results = null;
+    try {
+      for (const p of people) {
+        results = (await api(url(p), { method: "DELETE" })).results;
+        removed.push(p);
+      }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+    showLatest(results);
+    if (!removed.length) return;
+    if (onRemoved) onRemoved(removed.map((p) => p.id));
+    if (removed.length < people.length) return;
+    showToast(t("toast_match_removed", { name: names }), false, {
+      duration: 6000,
+      actionLabel: t("btn_undo"),
+      onAction: () => restoreMatchedPhoto(eventId, people, filename, onUndone),
     });
-    state.results = out.results;
-    lastRenderedClustersKey = "";
-    renderResults();
-    showToast(t("toast_match_removed", { name: personName }));
-    return out.results;
+  }
+
+  async function restoreMatchedPhoto(eventId, people, filename, onUndone) {
+    let out = null;
+    let complete = true;
+    try {
+      for (const p of people) {
+        out = await api(`/api/events/${eventId}/matches/${p.id}/${encodeURIComponent(filename)}/restore`, { method: "POST" });
+        complete = complete && out.restored;
+      }
+      const name = people.map((p) => p.name).join(", ");
+      showToast(t(complete ? "toast_match_restored" : "toast_match_restored_later", { name }));
+      if (complete && onUndone) onUndone();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+    if (out && state.results && state.results.event_id === eventId) {
+      state.results = out.results;
+      lastRenderedClustersKey = "";
+      renderResults();
+    }
+  }
+
+  // One person: removed at once. A group photo: ask whose folder it leaves, everyone by default.
+  function askRemoval(anchor, eventId, match, { preselect = null, ...callbacks } = {}) {
+    const people = match.person_id
+      ? [{ id: match.person_id, name: match.person_name }]
+      : (match.people_ids || []).map((id, i) => ({ id, name: match.people_names[i] }));
+    if (people.length < 2) {
+      if (people.length) removeMatchedPhoto(eventId, people, match.filename, callbacks);
+      return;
+    }
+    const chosen = new Set(preselect || people.map((p) => p.id));
+    toggleCheckPanel(anchor, {
+      t,
+      title: t("remove_from_title"),
+      getContent: () => ({
+        rows: [
+          { heading: t("remove_from_title") },
+          ...people.map((p) => ({ id: p.id, label: p.name, checked: chosen.has(p.id) })),
+        ],
+        onToggle: (id, checked) => {
+          if (checked) chosen.add(id);
+          else chosen.delete(id);
+          refreshCheckPanel();
+        },
+        footer: {
+          label: chosen.size === people.length ? t("btn_remove_all", { n: people.length }) : t("btn_remove_some", { n: chosen.size }),
+          primary: true,
+          disabled: !chosen.size,
+          onClick: (close) => {
+            close();
+            removeMatchedPhoto(eventId, people.filter((p) => chosen.has(p.id)), match.filename, callbacks);
+          },
+        },
+      }),
+    });
+  }
+
+  // After a new search: say how many photos were never shown before, and lead straight to them.
+  function announceNewPhotos(snap, hadResults) {
+    const res = state.results;
+    if (!hadResults || !res || res.event_id !== snap.event_id) return;
+    const count = Object.values(res.people || {}).reduce((n, p) => n + (p.matches || []).filter((m) => m.is_new).length, 0);
+    if (!count) {
+      showToast(t("toast_no_new_photos"));
+      return;
+    }
+    showToast(t("toast_new_photos", { count }), false, {
+      dismissible: true,
+      actionLabel: t("btn_see_new_photos"),
+      onAction: () => {
+        goToStep(4);
+        showResultsView("new", ALL_RESULTS_ID);
+      },
+    });
   }
 
   async function addResultsToDb(eventId, personId, filenames = null, triggerBtn = null) {
@@ -1191,7 +1349,9 @@
         } else {
           showToast(t("toast_job_cancelled"));
         }
+        const hadResults = Boolean(state.results && state.results.event_id === snap.event_id);
         await FA.refreshAll();
+        if (snap.status === "completed") announceNewPhotos(snap, hadResults);
         const st = await api("/api/status");
         updateModelStatus(st.model);
       }
@@ -1431,7 +1591,7 @@
       if (state.lightboxMode !== "results") return;
       const m = state.lightboxMatches[state.lightboxIndex];
       if (!m || !state.lightboxEventId) return;
-      const pid = state.lightboxPersonId || "all";
+      const pid = state.lightboxPersonId || m.person_id || "all";
       await addResultsToDb(state.lightboxEventId, pid, [m.filename], $("lightbox-add-db"));
     });
 
@@ -1482,7 +1642,7 @@
     renderPetSensitivityState,
     loadResultsForActiveEvent,
     renderResults,
-    removeMatchedPhoto,
+    askRemoval,
     attachJobStream,
     closeResultsTagsMenu,
     closeBurstModal,

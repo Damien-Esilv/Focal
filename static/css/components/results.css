@@ -63,7 +63,7 @@
 
 .lightbox-bar-right button {
   height: 40px;
-  padding: 0 1.15rem;
+  padding: 0 0.95rem;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -73,6 +73,8 @@
 .lightbox-action-btn {
   font-size: 0.85rem;
 }
+/* Same width for both labels: the photo must not shift while zooming */
+#lightbox-zoom-face { min-width: 188px; }
 
 .lightbox-counter {
   font-size: 0.82rem;
@@ -96,8 +98,43 @@
   position: relative;
   flex: 0 0 auto;
   transform-origin: center center;
-  transition: transform 0.34s var(--ease-out-expo);
-  will-change: transform;
+}
+.lightbox-media-frame.is-animating {
+  transition: transform 0.34s var(--ease-out-expo), width 0.34s var(--ease-out-expo), height 0.34s var(--ease-out-expo);
+}
+.lightbox-faces {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.4rem;
+  width: max-content;
+  max-width: calc(100% - 28px);
+  max-height: 30%;
+  overflow-y: auto;
+}
+.lightbox-face-chip {
+  height: 34px;
+  padding: 0 0.85rem;
+  border: 1px solid var(--border-dark-strong);
+  border-radius: var(--radius-pill);
+  background: rgba(3, 27, 54, 0.86);
+  color: var(--color-paper);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.lightbox-face-chip:hover { border-color: var(--color-aqua); }
+.lightbox-face-chip.active {
+  background: var(--color-aqua);
+  border-color: var(--color-aqua);
+  color: var(--color-navy);
 }
 .lightbox-media-frame.is-zoomed {
   cursor: grab;
@@ -299,7 +336,7 @@
   position: absolute;
   top: -11px;
   left: 50%;
-  transform: translateX(-50%) scale(var(--lb-inv-scale, 1));
+  transform: translateX(-50%);
   transform-origin: center bottom;
   white-space: nowrap;
   font-size: 0.68rem;
@@ -704,6 +741,32 @@
   justify-content: flex-start;
   padding-left: 0.85rem;
   border-left: 1px solid var(--border-light);
+}
+.results-view-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.results-mark-seen {
+  border: none;
+  background: none;
+  padding: 0 0.35rem;
+  min-height: 32px;
+  color: var(--color-navy);
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.cooccur-pill.is-new:not(.active) {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+.card-tag-new {
+  background: var(--color-navy);
+  color: var(--color-white);
 }
 .cooccur-pill {
   border: 1px solid rgba(11, 44, 82, 0.16);

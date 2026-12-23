@@ -1471,6 +1471,51 @@ def _build_burst_groups(
     return burst_groups, file_to_burst
 
 
+def _carry_review(event: dict[str, Any], prev_results: dict[str, Any]) -> dict[str, Any]:
+    """
+    What the user already sorted in earlier searches of the same gallery, per person:
+      - "seen": photos already proposed, so that only the others are flagged as new;
+      - "removed": matches the user took out, which must not come back.
+    File names only identify a photo within one gallery, hence "source".
+    """
+    source = [event.get("source_type") or "url", (event.get("source") or "").strip()]
+    prev = prev_results.get("review") or {}
+    if prev.get("source", source) != source:
+        return {"source": source, "seen": {}, "removed": {}}
+    seen = {pid: set(names) for pid, names in (prev.get("seen") or {}).items()}
+    for pid, entry in (prev_results.get("people") or {}).items():
+        seen.setdefault(pid, set()).update(
+            m["filename"] for m in entry.get("matches") or [] if not m.get("is_new")
+        )
+    return {
+        "source": source,
+        "seen": {pid: sorted(names) for pid, names in seen.items()},
+        "removed": {pid: list(rows) for pid, rows in (prev.get("removed") or {}).items()},
+    }
+
+
+def export_single_photo(event: dict[str, Any], src: Path, dst: Path) -> None:
+    """Copy one photo to an output folder with the same place and date as a complete export."""
+    source = (event.get("source") or "").strip()
+    if event.get("source_type") == "folder" and Path(source).expanduser().is_dir():
+        names = list(build_local_photo_map(source))
+    else:
+        names = [p.name for p in get_event_photos_dir(event["id"]).iterdir() if not p.name.startswith(".")]
+    index, total = build_chronological_positions(names).get(dst.name, (0, 1))
+    loc = event.get("location") or {}
+    plan = prepare_metadata_plan(
+        src,
+        lat=loc.get("lat"),
+        lon=loc.get("lon"),
+        apply_gps_if_missing=bool(loc.get("apply_if_missing", True)),
+        gps_mode=loc.get("gps_mode") if loc.get("gps_mode") in ("hybrid", "overwrite") else "hybrid",
+        date_config=event.get("date_config") or None,
+        photo_index=index,
+        total_photos=total,
+    )
+    write_prepared_metadata(src, dst, plan)
+
+
 def export_matches(
     *,
     event: dict[str, Any],
@@ -1486,6 +1531,7 @@ def export_matches(
     Copy matched high-res photos into <output_dir>/<event_name>/<person_name>/.
     If a photo matches multiple people, it is copied into EVERY matched person's folder.
     Safely removes previously Focal-exported files that no longer match.
+    Photos the user removed stay out, and those never proposed before carry "is_new".
     """
     output_base = Path(event["output_dir"]).expanduser()
     event_folder = output_base / sanitize_folder_name(event["name"], fallback="Evenement")
@@ -1501,6 +1547,10 @@ def export_matches(
 
     prev_results = load_event_results(event["id"]) or {}
     prev_people = prev_results.get("people") or {}
+    review = _carry_review(event, prev_results)
+    # A first search has nothing to be compared with: every photo would be new
+    flag_new = bool(review["seen"])
+    removed_names = {pid: {m["filename"] for m in rows} for pid, rows in review["removed"].items()}
 
     filter_blurry = bool(event.get("filter_blurry", False))
     filter_duplicates = bool(event.get("filter_duplicates", False))
@@ -1534,6 +1584,20 @@ def export_matches(
             filter_blurry=filter_blurry,
             filter_duplicates=filter_duplicates,
         )
+        removed = removed_names.get(pid)
+        if removed:
+            # Duplicates of a removed photo stay hidden too, except one the user had chosen instead
+            first_choice = {r["filename"] for r in kept}
+            shown = {m["filename"] for m in (prev_people.get(pid) or {}).get("matches") or []}
+            rows_in = [r for r in rows_in if r["filename"] not in removed]
+            kept, n_blur, n_dup = _filter_person_matches(
+                rows_in,
+                photo_map,
+                metrics_cache,
+                filter_blurry=filter_blurry,
+                filter_duplicates=filter_duplicates,
+            )
+            kept = [r for r in kept if r["filename"] in first_choice or r["filename"] in shown]
         filtered_raw[pid] = kept
         if n_blur > 0 or n_dup > 0:
             kept_set = {r["filename"] for r in kept}
@@ -1595,7 +1659,11 @@ def export_matches(
             return None
         dst = person_dir / fname
         meta = write_prepared_metadata(src, dst, plan)
-        shared_names = [person_names[cid] for cid in r.get("co_match_ids", []) if cid in person_names]
+        shared_names = [
+            person_names[cid]
+            for cid in r.get("co_match_ids", [])
+            if cid in person_names and fname not in removed_names.get(cid, ())
+        ]
 
         bbox_norm: list[float] | None = None
         precomputed_bn = r.get("bbox_norm")
@@ -1711,6 +1779,12 @@ def export_matches(
         if person_dir.exists() and not any(person_dir.iterdir()):
             person_dir.rmdir()
 
+        if flag_new:
+            already_seen = set(review["seen"].get(pid, ()))
+            for me in exported_matches:
+                if me["filename"] not in already_seen:
+                    me["is_new"] = True
+
         exif_dt_map = {fn: unique_plans[fn].get("exif_datetime") for fn in unique_plans}
         burst_groups, file_to_burst = _build_burst_groups(
             raw_matches.get(pid, []),
@@ -1823,6 +1897,7 @@ def export_matches(
         "total_faces": total_faces,
         "run_at": now_iso(),
         "metadata_summary": metadata_summary,
+        "review": review,
         "people": people_results,
     }
 

@@ -825,6 +825,7 @@
           <div class="results-toolbar">
             <div id="results-person-tabs" class="person-filter-tabs"></div>
             <div id="results-controls" class="results-controls">
+              <div id="results-view-wrap" class="results-view-wrap hidden"></div>
               <div class="results-sort-wrap">
                 <label for="results-sort" class="results-control-label" data-i18n="label_results_sort">Sort</label>
                 <select id="results-sort" class="input-light results-select">
@@ -847,8 +848,8 @@
           </div>
           <div id="results-grid" class="mixtape-grid"></div>
           <div id="results-empty" class="empty-editorial hidden">
-            <p class="serif-title" data-i18n="results_empty_title">No matches for this filter</p>
-            <p class="body-muted" data-i18n="results_empty_desc">Try lowering the threshold in Step 03 and click "Recalculate (cache)".</p>
+            <p id="results-empty-title" class="serif-title" data-i18n="results_empty_title">No matches for this filter</p>
+            <p id="results-empty-desc" class="body-muted" data-i18n="results_empty_desc">Try lowering the threshold in Step 03 and click "Recalculate (cache)".</p>
           </div>
           <details id="results-clusters-section" class="clusters-accordion hidden" open>
             <summary class="clusters-accordion-summary">
@@ -917,7 +918,7 @@
             <kbd class="kbd-hint">I</kbd>
           </button>
           <button id="lightbox-add-db" class="btn-outline-light lightbox-action-btn hidden" type="button" data-i18n="btn_lightbox_add_db">Add to references</button>
-          <button id="lightbox-remove" class="btn-danger-light lightbox-action-btn" type="button" data-i18n="btn_remove_match" data-i18n-title="title_shortcut_delete">Remove from folder</button>
+          <button id="lightbox-remove" data-panel="lightbox-remove" class="btn-danger-light lightbox-action-btn" type="button" data-i18n="btn_remove_match" data-i18n-title="title_shortcut_delete">Remove from folder</button>
           <button id="lightbox-close" class="btn-outline-light lightbox-action-btn" type="button">
             <span data-i18n="btn_close_short">Close</span>
             <kbd id="lightbox-close-kbd" class="kbd-hint">F</kbd>
@@ -940,6 +941,7 @@
           </div>
           <div id="lightbox-face-boxes" class="face-picker-boxes hidden"></div>
         </div>
+        <div id="lightbox-faces" class="lightbox-faces hidden"></div>
         <button id="lightbox-next" class="lightbox-nav lightbox-next" type="button" aria-label="Next">→</button>
       </div>
       <aside id="lightbox-info-panel" class="lightbox-info-panel hidden" aria-label="Photo details">
@@ -1146,6 +1148,7 @@
           <h4 class="settings-section-title" data-i18n="guide_sec_tips_title">Pro Tips</h4>
           <ul class="guide-tip-list">
             <li data-i18n="guide_tip_refs"></li>
+            <li data-i18n="guide_tip_review"></li>
             <li data-i18n="guide_tip_group"></li>
             <li data-i18n="guide_tip_face_detail"></li>
             <li data-i18n="guide_tip_burst_clock"></li>
@@ -1157,6 +1160,7 @@
           <div class="guide-shortcuts-grid">
             <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">←</kbd><kbd class="kbd-hint">→</kbd></span><span data-i18n="shortcut_nav_label"></span></div>
             <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">Z</kbd></span><span data-i18n="shortcut_zoom_label"></span></div>
+            <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">↑</kbd><kbd class="kbd-hint">↓</kbd></span><span data-i18n="shortcut_face_label"></span></div>
             <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">B</kbd></span><span data-i18n="shortcut_box_label"></span></div>
             <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">I</kbd></span><span data-i18n="shortcut_info_label"></span></div>
             <div class="guide-shortcut-row"><span class="guide-keys"><kbd class="kbd-hint">R</kbd><kbd class="kbd-hint">0</kbd></span><span data-i18n="shortcut_reset_label"></span></div>

@@ -32,6 +32,7 @@ from core.geo_exif import (
 )
 from core.media_loader import open_pil_image
 from core.pet_engine import pet_engine
+from core.pipeline import export_single_photo
 from core.storage import (
     create_person,
     get_app_settings,
@@ -52,6 +53,7 @@ from routes.people import ensure_person_refs_resolved
 from routes.shared import (
     AddToDbPayload,
     ApplyTagsPayload,
+    SeenPayload,
     render_cluster_avatar_cached,
     render_full_jpeg,
     render_jpeg_thumbnail,
@@ -174,6 +176,15 @@ def _rmdir_if_empty_or_dsstore(directory: Path) -> bool:
     return False
 
 
+def _set_removed(results: dict[str, Any], person_id: str, filename: str, row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Remember a match the user took out (row), or forget it (None). Returns the one remembered so far."""
+    removed = results.setdefault("review", {}).setdefault("removed", {})
+    rows = removed.get(person_id) or []
+    known = next((m for m in rows if m.get("filename") == filename), None)
+    removed[person_id] = [m for m in rows if m is not known] + ([row] if row else [])
+    return known
+
+
 @router.delete("/api/events/{event_id}/matches/{person_id}/{filename}")
 def api_remove_match(event_id: str, person_id: str, filename: str) -> dict[str, Any]:
     results = load_event_results(event_id)
@@ -190,6 +201,9 @@ def api_remove_match(event_id: str, person_id: str, filename: str) -> dict[str, 
         if target.exists() and target.is_file():
             target.unlink(missing_ok=True)
 
+    row = next((m for m in p_entry.get("matches", []) if m.get("filename") == filename), None)
+    if row:
+        _set_removed(results, person_id, filename, row)
     p_entry["matches"] = [m for m in p_entry.get("matches", []) if m.get("filename") != filename]
     p_entry["exported_filenames"] = [f for f in p_entry.get("exported_filenames", []) if f != filename]
 
@@ -205,6 +219,51 @@ def api_remove_match(event_id: str, person_id: str, filename: str) -> dict[str, 
     save_event_results(event_id, results)
     _invalidate_event_cluster_cache(event_id)
     return {"removed": True, "results": results}
+
+
+@router.post("/api/events/{event_id}/matches/{person_id}/{filename}/restore")
+def api_restore_match(event_id: str, person_id: str, filename: str) -> dict[str, Any]:
+    """Undo a removal. Without the original at hand (cache cleared), the next search brings the photo back."""
+    ev = get_event(event_id)
+    results = load_event_results(event_id)
+    if not ev or not results:
+        raise HTTPException(status_code=404, detail="Aucun résultat enregistré.")
+    row = _set_removed(results, person_id, filename, None)
+    if not row:
+        raise HTTPException(status_code=404, detail="Cette photo n'a pas été retirée.")
+
+    p_entry = (results.get("people") or {}).get(person_id)
+    src = resolve_event_photo_path(ev, filename)
+    restored = bool(p_entry and src and results.get("event_folder"))
+    if restored:
+        folder = Path(
+            p_entry.get("folder_path")
+            or Path(results["event_folder"]) / sanitize_folder_name(p_entry["person_name"], fallback="Personne")
+        ).expanduser()
+        dst = safe_child_path(folder, filename)
+        if not dst.exists():
+            export_single_photo(ev, src, dst)
+        p_entry["folder_path"] = str(folder)
+        p_entry.setdefault("matches", []).append({**row, "output_path": str(dst)})
+        p_entry.setdefault("exported_filenames", []).append(filename)
+
+    save_event_results(event_id, results)
+    _invalidate_event_cluster_cache(event_id)
+    return {"restored": restored, "results": results}
+
+
+@router.post("/api/events/{event_id}/results/seen")
+def api_mark_results_seen(event_id: str, payload: SeenPayload) -> dict[str, Any]:
+    """The user went through the new photos of one person, or of everyone."""
+    results = load_event_results(event_id)
+    if not results:
+        raise HTTPException(status_code=404, detail="Aucun résultat enregistré.")
+    for pid, entry in (results.get("people") or {}).items():
+        if payload.person_id in ("all", pid):
+            for m in entry.get("matches") or []:
+                m.pop("is_new", None)
+    save_event_results(event_id, results)
+    return {"results": results}
 
 
 def _match_face_idx_by_bbox(faces_meta: list[dict[str, Any]], target_bbox: list[float] | None) -> int | None:
@@ -1089,7 +1148,8 @@ def api_promote_cluster_to_person(
             "exported_filenames": [],
             "burst_groups": {},
         }
-        seen_fnames = {m.get("filename") for m in p_entry.get("matches") or []}
+        removed_rows = ((cur_results.get("review") or {}).get("removed") or {}).get(pid) or []
+        seen_fnames = {m.get("filename") for m in [*(p_entry.get("matches") or []), *removed_rows]}
         for f_entry in cluster.get("faces") or []:
             fn = f_entry["filename"]
             if fn in seen_fnames:
@@ -1195,6 +1255,7 @@ def api_select_burst_shots(
         should_keep = fn in keep_set
         m["kept"] = should_keep
         if should_keep:
+            _set_removed(results, person_id, fn, None)
             if folder:
                 folder.mkdir(parents=True, exist_ok=True)
                 dst = safe_child_path(folder, fn)
@@ -1227,6 +1288,8 @@ def api_select_burst_shots(
                 if target.exists() and target.is_file():
                     target.unlink(missing_ok=True)
                     deleted_count += 1
+            if fn in existing_by_fn:
+                _set_removed(results, person_id, fn, existing_by_fn[fn])
             p_entry["matches"] = [row for row in (p_entry.get("matches") or []) if row.get("filename") != fn]
             p_entry["exported_filenames"] = [f for f in (p_entry.get("exported_filenames") or []) if f != fn]
 

@@ -654,8 +654,65 @@
       const found = faces.find((f) => f.idx === targetIdx) || faces[0];
       return found && Array.isArray(found.bbox_norm) && found.bbox_norm.length === 4 ? found.bbox_norm : null;
     }
+    const faces = lightboxFaces();
+    if (faces.length) return (faces[state.lightboxFaceIdx] || faces[0]).bbox_norm;
     const m = state.lightboxMatches[state.lightboxIndex];
     return m && Array.isArray(m.bbox_norm) && m.bbox_norm.length === 4 ? m.bbox_norm : null;
+  }
+
+  // Everyone found in the photo, when it is shown for the whole group rather than for one person
+  function lightboxFaces() {
+    const m = state.lightboxMatches[state.lightboxIndex];
+    if (state.lightboxMode !== "results" || state.lightboxPersonId || !m || m.person_id) return [];
+    return m.all_faces || [];
+  }
+
+  function isLightboxZoomed() {
+    return Boolean(state.lightboxView || (state.zoomLightboxFace && getActiveLightboxBbox()));
+  }
+
+  let zoomAnimation = null;
+  function setLightboxZoom(onFace) {
+    state.zoomLightboxFace = onFace;
+    state.lightboxView = null;
+    const frame = $("lightbox-media-frame");
+    frame.classList.add("is-animating");
+    clearTimeout(zoomAnimation);
+    zoomAnimation = setTimeout(() => frame.classList.remove("is-animating"), 380);
+    syncLightboxActionButtons();
+    positionLightboxMediaAndOverlay();
+  }
+
+  function zoomOnFace(idx) {
+    state.lightboxFaceIdx = idx;
+    setLightboxZoom(true);
+  }
+
+  function stepLightboxFace(delta) {
+    const count = lightboxFaces().length;
+    if (!count) return;
+    const onFace = state.zoomLightboxFace && !state.lightboxView;
+    zoomOnFace(onFace ? (state.lightboxFaceIdx + delta + count) % count : state.lightboxFaceIdx);
+  }
+
+  function renderLightboxFaces() {
+    const strip = $("lightbox-faces");
+    const faces = lightboxFaces();
+    strip.innerHTML = "";
+    strip.classList.toggle("hidden", faces.length < 2);
+    if (faces.length < 2) return;
+    const onFace = state.zoomLightboxFace && !state.lightboxView;
+    faces.forEach((f, idx) => {
+      const active = onFace && idx === state.lightboxFaceIdx;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "lightbox-face-chip" + (active ? " active" : "");
+      btn.setAttribute("aria-pressed", String(active));
+      btn.textContent = `${f.person_name} · ${((f.score || 0) * 100).toFixed(0)} %`;
+      btn.title = t("shortcut_face_hint");
+      btn.addEventListener("click", () => (active ? setLightboxZoom(false) : zoomOnFace(idx)));
+      strip.appendChild(btn);
+    });
   }
 
   function setBtnLabelWithKbd(btn, labelText, kbdText) {
@@ -672,10 +729,12 @@
     const bbox = getActiveLightboxBbox();
     const hasBbox = Boolean(bbox);
     const zoomBtn = $("lightbox-zoom-face");
-    zoomBtn.classList.toggle("hidden", !hasBbox);
-    setBtnLabelWithKbd(zoomBtn, state.zoomLightboxFace ? t("btn_unzoom_face") : t("btn_zoom_face"), "Z");
+    const zoomed = isLightboxZoomed();
+    zoomBtn.classList.toggle("hidden", !hasBbox && !zoomed);
+    setBtnLabelWithKbd(zoomBtn, zoomed ? t("btn_unzoom_face") : t("btn_zoom_face"), "Z");
     zoomBtn.title = t("shortcut_zoom_hint");
-    zoomBtn.classList.toggle("is-active", state.zoomLightboxFace);
+    zoomBtn.classList.toggle("is-active", zoomed);
+    renderLightboxFaces();
 
     const boxBtn = $("lightbox-toggle-box");
     const hasBoxes =
@@ -780,6 +839,32 @@
     refreshLightboxInfoPanel();
   }
 
+  let shownView = { scale: 1, x: 0, y: 0 };
+
+  function moveLightboxView(dx, dy) {
+    state.lightboxView = { scale: shownView.scale, x: shownView.x + dx, y: shownView.y + dy };
+    positionLightboxMediaAndOverlay();
+  }
+
+  // Zoom by a factor while the point under the pointer stays in place
+  function zoomLightboxAt(factor, clientX, clientY) {
+    const scale = Math.max(1, Math.min(8, shownView.scale * factor));
+    const wasZoomed = isLightboxZoomed();
+    if (scale <= 1.01) {
+      state.zoomLightboxFace = false;
+      state.lightboxView = null;
+    } else {
+      const r = $("lightbox-stage").getBoundingClientRect();
+      const px = clientX - (r.left + r.width / 2);
+      const py = clientY - (r.top + r.height / 2);
+      const ratio = scale / shownView.scale;
+      state.lightboxView = { scale, x: px - (px - shownView.x) * ratio, y: py - (py - shownView.y) * ratio };
+    }
+    $("lightbox-media-frame").classList.remove("is-animating");
+    positionLightboxMediaAndOverlay();
+    if (wasZoomed !== isLightboxZoomed() || $("lightbox-faces").querySelector(".active")) syncLightboxActionButtons();
+  }
+
   function positionLightboxMediaAndOverlay() {
     const lightbox = $("lightbox");
     const frame = $("lightbox-media-frame");
@@ -803,32 +888,32 @@
     const scale = Math.min(sw / nw, sh / nh);
     const rw = nw * scale;
     const rh = nh * scale;
-    frame.style.width = `${rw}px`;
-    frame.style.height = `${rh}px`;
 
     const bbox = getActiveLightboxBbox();
-    if (state.zoomLightboxFace && bbox) {
+    let view = { scale: 1, x: 0, y: 0 };
+    if (state.lightboxView) {
+      view = state.lightboxView;
+    } else if (state.zoomLightboxFace && bbox) {
       const [x1, y1, x2, y2] = bbox;
-      const cx = (x1 + x2) / 2;
-      const cy = (y1 + y2) / 2;
       const boxSpan = Math.max(0.08, Math.max(x2 - x1, y2 - y1));
-      const zoomScale = Math.min(4.2, Math.max(2.0, 0.36 / boxSpan));
-      const baseTx = (0.5 - cx) * rw * zoomScale;
-      const baseTy = (0.5 - cy) * rh * zoomScale;
-      const maxOffX = Math.max(0, (rw * zoomScale - rw * 0.2) / 2);
-      const maxOffY = Math.max(0, (rh * zoomScale - rh * 0.2) / 2);
-      const tx = Math.max(-maxOffX, Math.min(maxOffX, baseTx + (state.lightboxPanX || 0)));
-      const ty = Math.max(-maxOffY, Math.min(maxOffY, baseTy + (state.lightboxPanY || 0)));
-      state.lightboxPanX = tx - baseTx;
-      state.lightboxPanY = ty - baseTy;
-      frame.style.transform = `translate(${tx.toFixed(1)}px, ${ty.toFixed(1)}px) scale(${zoomScale.toFixed(3)})`;
-      frame.style.setProperty("--lb-inv-scale", (1 / zoomScale).toFixed(3));
-      frame.classList.add("is-zoomed");
-    } else {
-      frame.style.transform = "";
-      frame.style.setProperty("--lb-inv-scale", "1");
-      frame.classList.remove("is-zoomed", "is-dragging");
+      const zoom = Math.min(4.2, Math.max(2.0, 0.36 / boxSpan));
+      view = { scale: zoom, x: (0.5 - (x1 + x2) / 2) * rw * zoom, y: (0.5 - (y1 + y2) / 2) * rh * zoom };
     }
+    // How far the photo may be moved: none at full view, up to its edges being centered from 2x on
+    const slack = Math.min(1, view.scale - 1);
+    const maxX = (slack * rw * (view.scale - 0.2)) / 2;
+    const maxY = (slack * rh * (view.scale - 0.2)) / 2;
+    shownView = {
+      scale: view.scale,
+      x: Math.max(-maxX, Math.min(maxX, view.x)),
+      y: Math.max(-maxY, Math.min(maxY, view.y)),
+    };
+    if (state.lightboxView) state.lightboxView = shownView;
+    // Real size instead of a CSS scale, which would blow up the face boxes and names as pixels
+    frame.style.width = `${(rw * shownView.scale).toFixed(1)}px`;
+    frame.style.height = `${(rh * shownView.scale).toFixed(1)}px`;
+    frame.style.transform = `translate(${shownView.x.toFixed(1)}px, ${shownView.y.toFixed(1)}px)`;
+    frame.classList.toggle("is-zoomed", shownView.scale > 1);
 
     if (state.lightboxMode === "person") {
       const faces = (state.facePicker && state.facePicker.photo && state.facePicker.photo.faces) || [];
@@ -847,8 +932,8 @@
     const label = $("lightbox-face-label");
     overlay.querySelectorAll(".lightbox-extra-face-box").forEach((el) => el.remove());
 
-    const multiFaces = !state.lightboxPersonId && m && Array.isArray(m.all_faces) && m.all_faces.length ? m.all_faces : null;
-    if (multiFaces) {
+    const multiFaces = lightboxFaces();
+    if (multiFaces.length) {
       const primary = multiFaces[0];
       const [x1, y1, x2, y2] = primary.bbox_norm;
       box.style.left = `${x1 * 100}%`;
@@ -881,7 +966,8 @@
     box.style.width = `${Math.max(2, (x2 - x1) * 100)}%`;
     box.style.height = `${Math.max(2, (y2 - y1) * 100)}%`;
     const scorePct = m ? `${(m.score * 100).toFixed(0)} %` : "";
-    label.textContent = state.lightboxPersonName ? `${state.lightboxPersonName} · ${scorePct}` : scorePct;
+    const who = state.lightboxPersonName || (m && m.person_name);
+    label.textContent = who ? `${who} · ${scorePct}` : scorePct;
     overlay.classList.remove("hidden");
   }
 
@@ -896,8 +982,7 @@
 
       const faces = photo.faces || [];
       state.lightboxMode = "person";
-      state.lightboxPanX = 0;
-      state.lightboxPanY = 0;
+      state.lightboxView = null;
       state.facePicker = { person: updatedPerson, photo, photos: updatedPerson.photos || [], filename };
 
       const fpPhotos = state.facePicker.photos;
@@ -1090,13 +1175,14 @@
     $("lightbox-person-footer").classList.add("hidden");
     const addDbBtn = $("lightbox-add-db");
     addDbBtn.textContent = t("btn_lightbox_add_db");
-    addDbBtn.classList.remove("hidden");
+    const row = matches[index] || {};
+    addDbBtn.classList.toggle("hidden", row.view === "removed");
     $("lightbox-face-boxes").classList.add("hidden");
     $("lightbox-face-boxes").innerHTML = "";
 
     const removeBtn = $("lightbox-remove");
     removeBtn.textContent = t("btn_remove_match");
-    removeBtn.classList.toggle("hidden", !personId);
+    removeBtn.classList.toggle("hidden", row.view === "removed");
 
     $("lightbox").classList.remove("hidden");
     syncScrollLock();
@@ -1144,8 +1230,8 @@
     const matches = state.lightboxMatches;
     if (!matches.length || state.lightboxIndex < 0) return;
     const seq = ++lightboxLoadSeq;
-    state.lightboxPanX = 0;
-    state.lightboxPanY = 0;
+    state.lightboxView = null;
+    state.lightboxFaceIdx = 0;
     const m = matches[state.lightboxIndex];
     const thumbUrl = `/api/events/${state.lightboxEventId}/preview/${encodeURIComponent(m.filename)}`;
     const fullUrl = `${thumbUrl}?full=true`;
@@ -1231,28 +1317,36 @@
       return;
     }
     const evId = state.lightboxEventId;
-    const personId = state.lightboxPersonId;
-    const personName = state.lightboxPersonName;
     const currentMatch = state.lightboxMatches[state.lightboxIndex];
-    if (!evId || !personId || !currentMatch) return;
-
-    const btn = $("lightbox-remove");
-    btn.disabled = true;
-    try {
-      const updatedResults = await FA.removeMatchedPhoto(evId, personId, personName, currentMatch.filename);
-      const updatedMatches = (updatedResults && updatedResults.people && updatedResults.people[personId] && updatedResults.people[personId].matches) || [];
-      if (!updatedMatches.length) {
-        closeLightbox();
-      } else {
-        state.lightboxMatches = updatedMatches;
-        state.lightboxIndex = Math.min(state.lightboxIndex, updatedMatches.length - 1);
-        renderLightboxFrame();
-      }
-    } catch (err) {
-      showToast(err.message, true);
-    } finally {
-      btn.disabled = false;
-    }
+    if (!evId || !currentMatch || state.lightboxMode !== "results") return;
+    // Zoomed on one face of a group photo: that is the person meant
+    const face = state.zoomLightboxFace && !state.lightboxView ? lightboxFaces()[state.lightboxFaceIdx] : null;
+    const before = { list: state.lightboxMatches, index: state.lightboxIndex };
+    let after = null;
+    const show = (list, index) => {
+      state.lightboxMatches = list;
+      state.lightboxIndex = index;
+      renderLightboxFrame();
+    };
+    FA.askRemoval($("lightbox-remove"), evId, currentMatch, {
+      preselect: face ? [face.person_id] : null,
+      onRemoved: (ids) => {
+        if ($("lightbox").classList.contains("hidden") || state.lightboxMatches !== before.list) return;
+        const left = (currentMatch.people_ids || []).filter((id) => !ids.includes(id));
+        const names = (currentMatch.people_names || []).filter((_, i) => left.includes(currentMatch.people_ids[i]));
+        const rest = (currentMatch.all_faces || []).filter((f) => left.includes(f.person_id));
+        const gone = Boolean(currentMatch.person_id) || !left.length;
+        // Keep going through the same list, in the order and with the filters on screen
+        after = before.list.flatMap((m) =>
+          m !== currentMatch ? [m] : gone ? [] : [{ ...m, people_ids: left, people_names: names, all_faces: rest, ...(rest[0] ? { score: rest[0].score, bbox_norm: rest[0].bbox_norm } : {}) }]
+        );
+        if (after.length) show(after, Math.min(before.index, after.length - 1));
+        else closeLightbox();
+      },
+      onUndone: () => {
+        if (!$("lightbox").classList.contains("hidden") && state.lightboxMatches === after) show(before.list, before.index);
+      },
+    });
   }
 
   function stepLightbox(delta) {
@@ -1277,10 +1371,9 @@
     if (errorEl) errorEl.classList.add("hidden");
     const frame = $("lightbox-media-frame");
     frame.style.transform = "";
-    frame.style.removeProperty("--lb-inv-scale");
-    frame.classList.remove("is-zoomed", "is-dragging", "is-swapping");
-    state.lightboxPanX = 0;
-    state.lightboxPanY = 0;
+    frame.classList.remove("is-zoomed", "is-dragging", "is-swapping", "is-animating");
+    state.lightboxView = null;
+    $("lightbox-faces").classList.add("hidden");
     $("lightbox-face-boxes").innerHTML = "";
     $("lightbox-face-boxes").classList.add("hidden");
     $("lightbox-person-footer").classList.add("hidden");
@@ -1464,35 +1557,56 @@
       clearPeopleFilters();
       renderPeople();
     });
-    $("lightbox-zoom-face").addEventListener("click", () => {
-      state.zoomLightboxFace = !state.zoomLightboxFace;
-      state.lightboxPanX = 0;
-      state.lightboxPanY = 0;
-      syncLightboxActionButtons();
-      positionLightboxMediaAndOverlay();
+    $("lightbox-zoom-face").addEventListener("click", () => setLightboxZoom(!isLightboxZoomed()));
+
+    // Trackpad: pinch to zoom (sent as Ctrl + wheel, or as gesture events by Safari and the Mac app),
+    // two fingers to move around. Mouse: Ctrl or Cmd + wheel.
+    const stage = $("lightbox-stage");
+    stage.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const unit = e.deltaMode === 1 ? 16 : 1;
+      if (e.ctrlKey || e.metaKey) {
+        const delta = Math.max(-30, Math.min(30, e.deltaY * unit));
+        zoomLightboxAt(Math.exp(-delta * 0.01), e.clientX, e.clientY);
+      } else if (isLightboxZoomed()) {
+        $("lightbox-media-frame").classList.remove("is-animating");
+        moveLightboxView(-e.deltaX * unit, -e.deltaY * unit);
+      }
+    }, { passive: false });
+    let pinchScale = 1;
+    stage.addEventListener("gesturestart", (e) => {
+      e.preventDefault();
+      pinchScale = 1;
     });
+    stage.addEventListener("gesturechange", (e) => {
+      e.preventDefault();
+      zoomLightboxAt(e.scale / pinchScale, e.clientX, e.clientY);
+      pinchScale = e.scale;
+    });
+    stage.addEventListener("gestureend", (e) => e.preventDefault());
 
     const mediaFrame = $("lightbox-media-frame");
     let panDrag = null;
     mediaFrame.addEventListener("pointerdown", (e) => {
-      if (!state.zoomLightboxFace || e.button !== 0) return;
+      if (!isLightboxZoomed() || e.button !== 0) return;
       if (e.target && e.target.closest && e.target.closest(".face-box")) return;
       e.preventDefault();
       panDrag = {
         pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        origPanX: state.lightboxPanX || 0,
-        origPanY: state.lightboxPanY || 0,
+        x: e.clientX,
+        y: e.clientY,
       };
       mediaFrame.classList.add("is-dragging");
       if (mediaFrame.setPointerCapture) mediaFrame.setPointerCapture(e.pointerId);
     });
     mediaFrame.addEventListener("pointermove", (e) => {
       if (!panDrag || e.pointerId !== panDrag.pointerId) return;
-      state.lightboxPanX = panDrag.origPanX + (e.clientX - panDrag.startX);
-      state.lightboxPanY = panDrag.origPanY + (e.clientY - panDrag.startY);
-      positionLightboxMediaAndOverlay();
+      const dx = e.clientX - panDrag.x;
+      const dy = e.clientY - panDrag.y;
+      if (!dx && !dy) return;
+      panDrag.x = e.clientX;
+      panDrag.y = e.clientY;
+      moveLightboxView(dx, dy);
     });
     const endPanDrag = (e) => {
       if (!panDrag || e.pointerId !== panDrag.pointerId) return;
@@ -1506,12 +1620,8 @@
     mediaFrame.addEventListener("pointercancel", endPanDrag);
     mediaFrame.addEventListener("dblclick", (e) => {
       if (e.target && e.target.closest && e.target.closest(".face-box")) return;
-      if (!getActiveLightboxBbox()) return;
-      state.zoomLightboxFace = !state.zoomLightboxFace;
-      state.lightboxPanX = 0;
-      state.lightboxPanY = 0;
-      syncLightboxActionButtons();
-      positionLightboxMediaAndOverlay();
+      if (isLightboxZoomed()) setLightboxZoom(false);
+      else if (getActiveLightboxBbox()) setLightboxZoom(true);
     });
     $("lightbox-toggle-box").addEventListener("click", () => {
       state.showLightboxFaceBox = !state.showLightboxFaceBox;
@@ -1540,6 +1650,8 @@
     toggleLightboxInfo,
     handleLightboxRemove,
     stepLightbox,
+    stepLightboxFace,
+    setLightboxZoom,
     closeLightbox,
     bindPeopleLightboxHandlers,
   });
